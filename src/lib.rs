@@ -4,46 +4,24 @@
 
 use core::slice;
 use std::{
-    borrow::Cow,
-    collections::HashMap,
-    marker::PhantomData,
-    ops::{Bound, Range, RangeBounds},
-    str::{CharIndices, Chars},
-    usize,
+    ops::{Bound, RangeBounds, RangeFrom},
+    str::{self, Chars},
 };
 
-struct StringCursor {}
+type CallBack<'a> = Option<Box<dyn FnMut(&'a str, &'a str) + 'a>>;
 
-#[test]
-fn test_char_indeces() {
-    //let k = 6;
-    //let kk = &raw mut k;
-    //assert_eq!()
-}
-
-type CallBack<'a> = Option<Box<dyn FnMut(&str, Chars<'a>)>>;
-
-struct Context<'a> {
+pub struct Context<'a> {
     iter: Chars<'a>,
     capture_callback: CallBack<'a>,
     //phantom: PhantomData<&'a ()>,
 }
 
 impl<'a> Context<'a> {
-    fn from(text: &'a str) -> Self {
+    pub fn from(text: &'a str) -> Self {
         Self {
             iter: text.chars(),
             capture_callback: None,
-            //phantom: PhantomData::default(),
         }
-    }
-
-    fn bos(&mut self) -> bool {
-        self.iter.next_back().is_none()
-    }
-
-    fn eos(&mut self) -> bool {
-        self.iter.next().is_none()
     }
 
     fn next(&mut self) -> Option<char> {
@@ -64,24 +42,41 @@ impl<'a> Context<'a> {
 
     fn add_capture_callback<T>(&mut self, fun: T)
     where
-        T: Fn(&str, Chars<'a>) + 'static,
+        T: FnMut(&'a str, &'a str) + 'a,
     {
         self.capture_callback = Some(Box::new(fun));
     }
 
-    fn call_capture_callback(&mut self, key: &str, start: Chars<'a>) {
-        self.capture_callback.as_mut().map(|x| {
-            (*x)(key, start);
-        });
+    fn call_capture_callback(&mut self, key: &'static str, start: Chars<'a>) {
+        if let Some(cb) = self.capture_callback.as_deref_mut() {
+            let slice = Self::get_slice_between_slices(start.as_str(), self.iter.as_str());
+            if let Some(slice) = slice {
+                (*cb)(key, slice);
+            }
+        }
+    }
+
+    fn get_slice_between_slices<'u>(str1: &'u str, str2: &'u str) -> Option<&'u str> {
+        let s1 = str1.as_ptr();
+        let s2 = str2.as_ptr();
+
+        unsafe {
+            let s1_end = s1.add(str1.len());
+
+            if !(s1..=s1_end).contains(&s2) {
+                return None;
+            }
+
+            let span = s2.offset_from(s1).try_into().ok()?;
+            let result = slice::from_raw_parts(s1, span);
+            str::from_utf8(result).ok()
+        }
     }
 }
 
-struct Rule<A>(A);
+pub struct Rule<A>(A);
 
-trait Tokenizer
-where
-    Self: Sized,
-{
+pub trait Tokenizer {
     fn check(&self, ctx: &mut Context) -> bool;
 
     /*
@@ -133,7 +128,7 @@ where
 
 */
 
-struct AnyRule;
+pub struct AnyRule;
 
 impl Tokenizer for AnyRule {
     fn check(&self, ctx: &mut Context) -> bool {
@@ -141,7 +136,7 @@ impl Tokenizer for AnyRule {
     }
 }
 
-const ANY: AnyRule = AnyRule;
+pub const ANY: AnyRule = AnyRule;
 
 /*
 macro_rules! impl_ops {
@@ -179,15 +174,14 @@ macro_rules! impl_ops {
 
 //impl_ops!(AnyRule);
 
-struct IsRule<'a>(&'a str);
+pub struct IsRule<'a>(&'a str);
 
 //impl_ops!(IsRule);
 
-impl<'a> Tokenizer for IsRule<'a> {
+impl Tokenizer for IsRule<'_> {
     fn check(&self, ctx: &mut Context) -> bool {
         let start = ctx.snapshot();
-        let mut it = self.0.chars();
-        while let Some(chpat) = it.next() {
+        for chpat in self.0.chars() {
             if let Some(chstr) = ctx.next() {
                 if chstr == chpat {
                     continue;
@@ -201,31 +195,30 @@ impl<'a> Tokenizer for IsRule<'a> {
     }
 }
 
-const fn exact(ch: &str) -> IsRule {
+pub const fn exact(ch: &str) -> IsRule {
     IsRule(ch)
 }
 
-struct InRule<'a>(&'a str);
+pub struct InRule<'a>(&'a str);
 
-impl<'a> Tokenizer for InRule<'a> {
+impl Tokenizer for InRule<'_> {
     fn check(&self, ctx: &mut Context) -> bool {
+        let start = ctx.snapshot();
         if let Some(ch) = ctx.next() {
             if self.0.contains(ch) {
-                true
-            } else {
-                false
+                return true;
             }
-        } else {
-            false
         }
+        ctx.restore(start);
+        false
     }
 }
 
-const fn within(set: &str) -> InRule {
+pub const fn within(set: &str) -> InRule {
     InRule(set)
 }
 
-struct SeqRule<A, B>(A, B);
+pub struct SeqRule<A, B>(A, B);
 
 impl<A, B> Tokenizer for SeqRule<A, B>
 where
@@ -272,55 +265,53 @@ where
     }
 }
 */
-struct EndRule;
+pub struct EndRule;
 
 //impl_ops!(EndRule);
 
 impl Tokenizer for EndRule {
     fn check(&self, ctx: &mut Context) -> bool {
-        ctx.eos()
+        ctx.next().is_some()
     }
 }
 
-const END: EndRule = EndRule;
+pub const END: EndRule = EndRule;
 
-struct BeginRule;
+pub struct BeginRule;
 
 impl Tokenizer for BeginRule {
     fn check(&self, ctx: &mut Context) -> bool {
-        true
+        ctx.previous().is_some()
     }
 }
 
-const BEGIN: BeginRule = BeginRule;
+pub const BEGIN: BeginRule = BeginRule;
 
-struct InRangeRule<A>(A);
+pub struct InRangeRule<A>(A);
 
 impl<A> Tokenizer for InRangeRule<A>
 where
     A: RangeBounds<char>,
 {
     fn check(&self, ctx: &mut Context) -> bool {
+        let start = ctx.snapshot();
         if let Some(ch) = ctx.next() {
-            if self.0.contains(&ch) {
-                true
-            } else {
-                false
-            }
+            self.0.contains(&ch)
         } else {
+            ctx.restore(start);
             false
         }
     }
 }
 
-const fn in_range<A>(range: A) -> InRangeRule<A>
+pub const fn in_range<A>(range: A) -> InRangeRule<A>
 where
     A: RangeBounds<char>,
 {
     InRangeRule(range)
 }
 
-struct OrRule<A, B>(A, B);
+pub struct OrRule<A, B>(A, B);
 
 impl<A, B> Tokenizer for OrRule<A, B>
 where
@@ -337,7 +328,7 @@ where
     }
 }
 
-const fn or<A, B>(a: A, b: B) -> OrRule<A, B>
+pub const fn or<A, B>(a: A, b: B) -> OrRule<A, B>
 where
     A: Tokenizer,
     B: Tokenizer,
@@ -379,7 +370,7 @@ macro_rules! and {
         $e
     };
     ($e1:expr, $($e2:expr),+) => {
-        and($e1, or!( $( $e2 ),+ ) )
+        and($e1, and!( $( $e2 ),+ ) )
     }
 }
 
@@ -396,7 +387,7 @@ where
 }
 */
 
-struct NotRule<A>(A);
+pub struct NotRule<A>(A);
 
 impl<A> Tokenizer for NotRule<A>
 where
@@ -468,7 +459,7 @@ where
     repeat(rule, 0..1)
 }
 
-const fn one_or_more<A>(rule: A) -> RepeatRule<A, impl RangeBounds<usize>>
+const fn one_or_more<A>(rule: A) -> RepeatRule<A, RangeFrom<usize>>
 where
     A: Tokenizer,
 {
@@ -482,7 +473,7 @@ where
     repeat(rule, 0..)
 }
 
-struct CheckCharRule<A>(A);
+pub struct CheckCharRule<A>(A);
 
 impl<A> Tokenizer for CheckCharRule<A>
 where
@@ -502,7 +493,7 @@ where
 
 type CharFunction = fn(char) -> bool;
 
-const fn check_char<A>(f: A) -> CheckCharRule<A>
+pub const fn check_char<A>(f: A) -> CheckCharRule<A>
 where
     A: Fn(char) -> bool,
 {
@@ -526,7 +517,7 @@ where
     }
 }
 
-const fn capture<A>(str: &'static str, r: A) -> CaptureRule<A>
+pub const fn capture<A>(str: &'static str, r: A) -> CaptureRule<A>
 where
     A: Tokenizer,
 {
@@ -534,37 +525,51 @@ where
 }
 
 //const SMALL_ALPHABET: InRangeRule<RangeInclusive<char>> = in_range('a'..='z');
-const SMALL_ALPHABET: CheckCharRule<CharFunction> = check_char(char::is_lowercase);
+pub const SMALL_ALPHABET: CheckCharRule<CharFunction> = check_char(char::is_lowercase);
 
-const CAPITAL_ALPHABET: CheckCharRule<CharFunction> = check_char(char::is_uppercase);
+pub const CAPITAL_ALPHABET: CheckCharRule<CharFunction> = check_char(char::is_uppercase);
 
-const DIGIT: CheckCharRule<CharFunction> = check_char(|c| char::is_digit(c, 10));
+pub const DIGIT: CheckCharRule<CharFunction> = check_char(|c| char::is_digit(c, 10));
 
-const ALPHABET: OrRule<CheckCharRule<CharFunction>, CheckCharRule<CharFunction>> =
+pub const ALPHABET: OrRule<CheckCharRule<CharFunction>, CheckCharRule<CharFunction>> =
     or(SMALL_ALPHABET, CAPITAL_ALPHABET);
 
-//const ALPHABET: OrRule<InRangeRule<RangeInclusive<char>>, InRangeRule<RangeInclusive<char>>> =
-//    OrRule(InRangeRule('a'..='z'), InRangeRule('A'..='Z'));
-
-const ALPHANUMERIC: OrRule<
+type AlphabetRule = OrRule<
     OrRule<CheckCharRule<CharFunction>, CheckCharRule<CharFunction>>,
     CheckCharRule<CharFunction>,
-> = or(ALPHABET, DIGIT);
+>;
 
-const SYMBOL: NotRule<
+pub const ALPHANUMERIC: AlphabetRule = or(ALPHABET, DIGIT);
+
+pub const SYMBOL: NotRule<
     OrRule<
         OrRule<CheckCharRule<CharFunction>, CheckCharRule<CharFunction>>,
         CheckCharRule<CharFunction>,
     >,
 > = not(ALPHANUMERIC);
 
-const WHITESPACE: CheckCharRule<CharFunction> = check_char(char::is_whitespace);
+pub const WHITESPACE: CheckCharRule<CharFunction> = check_char(char::is_whitespace);
+
+pub const WORD: RepeatRule<
+    OrRule<CheckCharRule<fn(char) -> bool>, CheckCharRule<fn(char) -> bool>>,
+    std::ops::RangeFrom<usize>,
+> = one_or_more(ALPHABET);
 
 fn check<A>(str: &str, a: A) -> bool
 where
     A: Tokenizer,
 {
     let mut ctx = Context::from(str);
+    a.check(&mut ctx)
+}
+
+fn match_callback<'a, A, F>(str: &'a str, a: A, fun: F) -> bool
+where
+    A: Tokenizer,
+    F: FnMut(&'a str, &'a str) + 'a,
+{
+    let mut ctx = Context::from(str);
+    ctx.add_capture_callback(fun);
     a.check(&mut ctx)
 }
 
@@ -644,13 +649,17 @@ mod tests {
         assert!(!check("O", within("CAME")));
     }
 
-    /*
     #[test]
 
     fn test_capture() {
-        let x = matches("O", capture("1", within("GONE")));
-        assert!(x.is_some());
-        assert_eq!(x.unwrap()["1"], vec!["O"])
+        let mut k = vec![];
+        match_callback(
+            "Osama",
+            seq!(capture("1", within("GONE")), capture("2", exact("sama"))),
+            |x, y| {
+                println!("{x:?} {y:?}");
+                k.push(y.to_owned());
+            },
+        );
     }
-    */
 }
