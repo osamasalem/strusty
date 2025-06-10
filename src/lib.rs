@@ -1,28 +1,76 @@
-#![warn(unused)]
-#![warn(dead_code)]
-#![feature(trait_alias)]
+#![allow(clippy::type_complexity)]
 
-use core::slice;
 use std::{
-    ops::{Bound, RangeBounds, RangeFrom},
+    cell::RefCell,
+    cmp::Ordering,
+    ops::{Bound, Range, RangeBounds, RangeFrom},
+    rc::Rc,
+    slice,
     str::{self, Chars},
 };
 
-type CallBack<'a> = Option<Box<dyn FnMut(&'a str, &'a str) + 'a>>;
-
-pub struct Context<'a> {
-    iter: Chars<'a>,
-    capture_callback: CallBack<'a>,
-    //phantom: PhantomData<&'a ()>,
+pub trait ContextLike {
+    type SnapshotType;
+    fn next(&mut self) -> Option<char>;
+    fn previous(&mut self) -> Option<char>;
+    fn snapshot(&self) -> Self::SnapshotType;
+    fn restore(&mut self, pos: Self::SnapshotType);
+    fn call_capture_callback(&mut self, key: &'static str, start: Self::SnapshotType);
+    fn compare_snapshot(&self, str1: &Self::SnapshotType) -> Option<Ordering>;
 }
 
-impl<'a> Context<'a> {
-    pub fn from(text: &'a str) -> Self {
+fn get_slice_between_slices<'caller_scope>(
+    str1: &'caller_scope str,
+    str2: &'caller_scope str,
+) -> Option<&'caller_scope str> {
+    let s1 = str1.as_ptr();
+    let s2 = str2.as_ptr();
+
+    unsafe {
+        let s1_end = s1.add(str1.len());
+
+        if !(s1..=s1_end).contains(&s2) {
+            return None;
+        }
+
+        let span = s2.offset_from(s1).try_into().ok()?;
+        let result = slice::from_raw_parts(s1, span);
+        str::from_utf8(result).ok()
+    }
+}
+
+pub struct MatchContext<'source, CALLBACK>
+where
+    CALLBACK: FnMut(&'static str, &'source str),
+{
+    iter: Chars<'source>,
+    capture_callback: CALLBACK,
+}
+
+impl<'source, CALLBACK> MatchContext<'source, CALLBACK>
+where
+    CALLBACK: FnMut(&'static str, &'source str),
+{
+    pub fn new(text: &'source str, cb: CALLBACK) -> Self {
         Self {
             iter: text.chars(),
-            capture_callback: None,
+            capture_callback: cb,
         }
     }
+}
+
+fn empty_callback(_: &str, _: &str) {}
+
+#[inline]
+fn default_context(text: &str) -> impl ContextLike<SnapshotType = Chars> {
+    MatchContext::new(text, empty_callback)
+}
+
+impl<'input, CALLBACK> ContextLike for MatchContext<'input, CALLBACK>
+where
+    CALLBACK: FnMut(&'static str, &'input str),
+{
+    type SnapshotType = Chars<'input>;
 
     fn next(&mut self) -> Option<char> {
         self.iter.next()
@@ -32,59 +80,79 @@ impl<'a> Context<'a> {
         self.iter.next_back()
     }
 
-    fn snapshot(&self) -> Chars<'a> {
+    fn snapshot(&self) -> Self::SnapshotType {
         self.iter.clone()
     }
 
-    fn restore(&mut self, pos: Chars<'a>) {
+    fn restore(&mut self, pos: Self::SnapshotType) {
         self.iter = pos;
     }
 
-    fn add_capture_callback<T>(&mut self, fun: T)
-    where
-        T: FnMut(&'a str, &'a str) + 'a,
-    {
-        self.capture_callback = Some(Box::new(fun));
-    }
-
-    fn call_capture_callback(&mut self, key: &'static str, start: Chars<'a>) {
-        if let Some(cb) = self.capture_callback.as_deref_mut() {
-            let slice = Self::get_slice_between_slices(start.as_str(), self.iter.as_str());
-            if let Some(slice) = slice {
-                (*cb)(key, slice);
-            }
+    fn call_capture_callback(&mut self, key: &'static str, start: Self::SnapshotType) {
+        let slice = get_slice_between_slices(start.as_str(), self.iter.as_str());
+        if let Some(slice) = slice {
+            (self.capture_callback)(key, slice);
         }
     }
 
-    fn get_slice_between_slices<'u>(str1: &'u str, str2: &'u str) -> Option<&'u str> {
+    fn compare_snapshot(&self, str1: &Self::SnapshotType) -> Option<Ordering> {
+        let str1 = str1.as_str();
+        let str2 = self.iter.as_str();
         let s1 = str1.as_ptr();
         let s2 = str2.as_ptr();
 
         unsafe {
             let s1_end = s1.add(str1.len());
+            let s2_end = s2.add(str2.len());
 
-            if !(s1..=s1_end).contains(&s2) {
+            if !(s1..=s1_end).contains(&s2) && !(s2..=s2_end).contains(&s1) {
                 return None;
             }
 
-            let span = s2.offset_from(s1).try_into().ok()?;
-            let result = slice::from_raw_parts(s1, span);
-            str::from_utf8(result).ok()
+            Some(s1.cmp(&s2))
         }
     }
 }
 
-pub struct Rule<A>(A);
+macro_rules! seq {
+    ($e:expr) => {
+      $e
+    };
+    ($e1:expr, $($e2:expr),+) => {
+        seq( $e1 , seq!( $( $e2 ),+ ) )
+    }
+}
 
-pub trait Tokenizer {
-    fn check(&self, ctx: &mut Context) -> bool;
+pub trait Tokenizer: Clone
+where
+    Self: Sized,
+{
+    fn check(&self, ctx: &mut impl ContextLike) -> bool;
 
-    /*
-    fn wrap(self) -> Rule<Self> {
-        Rule(self)
+    fn find<'callerscope>(
+        &self,
+        ctx: &mut impl ContextLike<SnapshotType = Chars<'callerscope>>,
+    ) -> Option<&'callerscope str> {
+        let init = ctx.snapshot();
+        if zero_or_more(and(ANY, not(self.clone()))).check(ctx) {
+            let start = ctx.snapshot();
+            if self.check(ctx) {
+                let end = ctx.snapshot();
+                return get_slice_between_slices(start.as_str(), end.as_str());
+            }
+        }
+        ctx.restore(init);
+        None
     }
 
-    fn maybe(self) -> RepeatRule<Self, impl RangeBounds<usize>> {
+    fn then<RULE>(self, other: RULE) -> SeqRule<Self, RULE>
+    where
+        RULE: Tokenizer,
+    {
+        seq(self, other)
+    }
+
+    fn maybe(self) -> RepeatRule<Self, Range<usize>> {
         optional(self)
     }
 
@@ -92,94 +160,31 @@ pub trait Tokenizer {
         not(self)
     }
 
-    fn then<A>(self, other: A) -> SeqRule<Self, A>
+    fn or<RULE>(self, other: RULE) -> OrRule<Self, RULE>
     where
-        A: Tokenizer,
-    {
-        seq(self, other)
-    }
-
-    fn or<A>(self, other: A) -> OrRule<Self, A>
-    where
-        A: Tokenizer,
+        RULE: Tokenizer,
     {
         or(self, other)
     }
-    */
 }
 
-/*
-struct Rule<A>(A)
-where
-    A: Tokenizer;
-
-impl<A> Rule<A>
-where
-    A: Tokenizer,
-{
-    fn check(&self, ctx: &mut Context) -> bool {
-        self.0.check(ctx)
-    }
-
-    fn consume(self) -> A {
-        self.0
-    }
-}
-
-*/
-
+#[derive(Copy, Clone)]
 pub struct AnyRule;
 
 impl Tokenizer for AnyRule {
-    fn check(&self, ctx: &mut Context) -> bool {
+    fn check(&self, ctx: &mut impl ContextLike) -> bool {
         ctx.next().is_some()
     }
 }
 
 pub const ANY: AnyRule = AnyRule;
 
-/*
-macro_rules! impl_ops {
-    ($name:ty) => {
-        impl<A> Add<A> for $name
-        where
-            A: Tokenizer,
-        {
-            fn add(self, rhs: A) -> Self::Output {
-                seq(self, rhs)
-            }
-            type Output = SeqRule<$name, A>;
-        }
+#[derive(Clone)]
 
-        impl<A> BitOr<A> for $name
-        where
-            A: Tokenizer,
-        {
-            type Output = OrRule<$name, A>;
-            fn bitor(self, rhs: A) -> Self::Output {
-                or(self, rhs)
-            }
-        }
-
-        impl Not for $name {
-            type Output = NotRule<$name>;
-            fn not(self) -> Self::Output {
-                NotRule(self)
-            }
-        }
-    };
-}
-
-*/
-
-//impl_ops!(AnyRule);
-
-pub struct IsRule<'a>(&'a str);
-
-//impl_ops!(IsRule);
+pub struct IsRule<'pattern>(&'pattern str);
 
 impl Tokenizer for IsRule<'_> {
-    fn check(&self, ctx: &mut Context) -> bool {
+    fn check(&self, ctx: &mut impl ContextLike) -> bool {
         let start = ctx.snapshot();
         for chpat in self.0.chars() {
             if let Some(chstr) = ctx.next() {
@@ -195,14 +200,15 @@ impl Tokenizer for IsRule<'_> {
     }
 }
 
-pub const fn exact(ch: &str) -> IsRule {
-    IsRule(ch)
+pub const fn exact(chr: &str) -> IsRule {
+    IsRule(chr)
 }
 
-pub struct InRule<'a>(&'a str);
+#[derive(Clone)]
+pub struct InRule<'pattern>(&'pattern str);
 
 impl Tokenizer for InRule<'_> {
-    fn check(&self, ctx: &mut Context) -> bool {
+    fn check(&self, ctx: &mut impl ContextLike) -> bool {
         let start = ctx.snapshot();
         if let Some(ch) = ctx.next() {
             if self.0.contains(ch) {
@@ -218,14 +224,15 @@ pub const fn within(set: &str) -> InRule {
     InRule(set)
 }
 
-pub struct SeqRule<A, B>(A, B);
+#[derive(Clone)]
+pub struct SeqRule<LEFT, RIGHT>(LEFT, RIGHT);
 
-impl<A, B> Tokenizer for SeqRule<A, B>
+impl<LEFT, RIGHT> Tokenizer for SeqRule<LEFT, RIGHT>
 where
-    A: Tokenizer,
-    B: Tokenizer,
+    LEFT: Tokenizer,
+    RIGHT: Tokenizer,
 {
-    fn check(&self, ctx: &mut Context) -> bool {
+    fn check(&self, ctx: &mut impl ContextLike) -> bool {
         let start = ctx.snapshot();
         if self.0.check(ctx) && self.1.check(ctx) {
             true
@@ -236,64 +243,54 @@ where
     }
 }
 
-const fn seq<A, B>(a: A, b: B) -> SeqRule<A, B>
+const fn seq<LEFT, RIGHT>(left: LEFT, right: RIGHT) -> SeqRule<LEFT, RIGHT>
 where
-    A: Tokenizer,
-    B: Tokenizer,
+    LEFT: Tokenizer,
+    RIGHT: Tokenizer,
 {
-    SeqRule(a, b)
+    SeqRule(left, right)
 }
 
-macro_rules! seq {
-    ($e:expr) => {
-      $e
-    };
-    ($e1:expr, $($e2:expr),+) => {
-        seq( $e1 , seq!( $( $e2 ),+ ) )
-    }
-}
-
-/*
-impl<A, B> Add<Rule<B>> for Rule<A>
-where
-    A: Tokenizer,
-    B: Tokenizer,
-{
-    type Output = Rule<SeqRule<A, B>>;
-    fn add(self, rhs: Rule<B>) -> Self::Output {
-        seq!(self, rhs)
-    }
-}
-*/
+#[derive(Clone)]
 pub struct EndRule;
 
-//impl_ops!(EndRule);
-
 impl Tokenizer for EndRule {
-    fn check(&self, ctx: &mut Context) -> bool {
-        ctx.next().is_some()
+    fn check(&self, ctx: &mut impl ContextLike) -> bool {
+        let start = ctx.snapshot();
+        if ctx.next().is_some() {
+            ctx.restore(start);
+            return false;
+        }
+        true
     }
 }
 
 pub const END: EndRule = EndRule;
 
+#[derive(Clone)]
 pub struct BeginRule;
 
 impl Tokenizer for BeginRule {
-    fn check(&self, ctx: &mut Context) -> bool {
-        ctx.previous().is_some()
+    fn check(&self, ctx: &mut impl ContextLike) -> bool {
+        let start = ctx.snapshot();
+        if ctx.previous().is_some() {
+            ctx.restore(start);
+            return false;
+        }
+        true
     }
 }
 
 pub const BEGIN: BeginRule = BeginRule;
 
-pub struct InRangeRule<A>(A);
+#[derive(Clone)]
+pub struct InRangeRule<CHARRANGE>(CHARRANGE);
 
-impl<A> Tokenizer for InRangeRule<A>
+impl<CHARRANGE> Tokenizer for InRangeRule<CHARRANGE>
 where
-    A: RangeBounds<char>,
+    CHARRANGE: RangeBounds<char> + Clone,
 {
-    fn check(&self, ctx: &mut Context) -> bool {
+    fn check(&self, ctx: &mut impl ContextLike) -> bool {
         let start = ctx.snapshot();
         if let Some(ch) = ctx.next() {
             self.0.contains(&ch)
@@ -304,21 +301,22 @@ where
     }
 }
 
-pub const fn in_range<A>(range: A) -> InRangeRule<A>
+pub const fn in_range<RANGE>(range: RANGE) -> InRangeRule<RANGE>
 where
-    A: RangeBounds<char>,
+    RANGE: RangeBounds<char>,
 {
     InRangeRule(range)
 }
 
-pub struct OrRule<A, B>(A, B);
+#[derive(Clone)]
+pub struct OrRule<LEFT, RIGHT>(LEFT, RIGHT);
 
-impl<A, B> Tokenizer for OrRule<A, B>
+impl<LEFT, RIGHT> Tokenizer for OrRule<LEFT, RIGHT>
 where
-    A: Tokenizer,
-    B: Tokenizer,
+    LEFT: Tokenizer,
+    RIGHT: Tokenizer,
 {
-    fn check(&self, ctx: &mut Context) -> bool {
+    fn check(&self, ctx: &mut impl ContextLike) -> bool {
         let start = ctx.snapshot();
         if self.0.check(ctx) || self.1.check(ctx) {
             return true;
@@ -328,12 +326,12 @@ where
     }
 }
 
-pub const fn or<A, B>(a: A, b: B) -> OrRule<A, B>
+pub const fn or<LEFT, RIGHT>(left: LEFT, right: RIGHT) -> OrRule<LEFT, RIGHT>
 where
-    A: Tokenizer,
-    B: Tokenizer,
+    LEFT: Tokenizer,
+    RIGHT: Tokenizer,
 {
-    OrRule(a, b)
+    OrRule(left, right)
 }
 
 macro_rules! or {
@@ -345,55 +343,56 @@ macro_rules! or {
     }
 }
 
-struct AndRule<A, B>(A, B);
+#[derive(Clone)]
+struct AndRule<LEFT, RIGHT>(LEFT, RIGHT);
 
-impl<A, B> Tokenizer for AndRule<A, B>
+impl<LEFT, RIGHT> Tokenizer for AndRule<LEFT, RIGHT>
 where
-    A: Tokenizer,
-    B: Tokenizer,
+    LEFT: Tokenizer,
+    RIGHT: Tokenizer,
 {
-    fn check(&self, ctx: &mut Context) -> bool {
-        self.0.check(ctx) || self.1.check(ctx)
+    fn check(&self, ctx: &mut impl ContextLike) -> bool {
+        let start = ctx.snapshot();
+        if self.0.check(ctx) {
+            let first = ctx.snapshot();
+            ctx.restore(start);
+            if self.1.check(ctx) {
+                if let Some(Ordering::Greater) = ctx.compare_snapshot(&first) {
+                    ctx.restore(first);
+                }
+                return true;
+            }
+        }
+        false
     }
 }
 
-const fn and<A, B>(a: A, b: B) -> AndRule<A, B>
+const fn and<LEFT, RIGHT>(left: LEFT, right: RIGHT) -> AndRule<LEFT, RIGHT>
 where
-    A: Tokenizer,
-    B: Tokenizer,
+    LEFT: Tokenizer,
+    RIGHT: Tokenizer,
 {
-    AndRule(a, b)
+    AndRule(left, right)
 }
 
 macro_rules! and {
     ($e:expr) => {
         $e
     };
+
     ($e1:expr, $($e2:expr),+) => {
         and($e1, and!( $( $e2 ),+ ) )
     }
 }
 
-/*
-impl<A, B> BitOr<Rule<B>> for Rule<A>
-where
-    A: Tokenizer,
-    B: Tokenizer,
-{
-    type Output = Rule<OrRule<A, B>>;
-    fn bitor(self, rhs: Rule<B>) -> Self::Output {
-        or!(self, rhs)
-    }
-}
-*/
+#[derive(Clone)]
+pub struct NotRule<RULE>(RULE);
 
-pub struct NotRule<A>(A);
-
-impl<A> Tokenizer for NotRule<A>
+impl<RULE> Tokenizer for NotRule<RULE>
 where
-    A: Tokenizer,
+    RULE: Tokenizer,
 {
-    fn check(&self, ctx: &mut Context) -> bool {
+    fn check(&self, ctx: &mut impl ContextLike) -> bool {
         let start = ctx.snapshot();
         if self.0.check(ctx) {
             ctx.restore(start);
@@ -404,30 +403,32 @@ where
     }
 }
 
-const fn not<A>(a: A) -> NotRule<A>
+const fn not<RULE>(rule: RULE) -> NotRule<RULE>
 where
-    A: Tokenizer,
+    RULE: Tokenizer,
 {
-    NotRule(a)
+    NotRule(rule)
 }
 
-const fn translate_bound(b: Bound<&usize>) -> usize {
-    match b {
+const fn translate_bound(bounds: Bound<&usize>) -> usize {
+    match bounds {
         Bound::Excluded(0) => 0,
         Bound::Excluded(x) => *x - 1,
         Bound::Unbounded => 1000,
         Bound::Included(x) => *x,
     }
 }
-
-struct RepeatRule<A, R>(A, R);
-
-impl<A, R> Tokenizer for RepeatRule<A, R>
+#[derive(Clone)]
+pub struct RepeatRule<RULE, RANGE>(RULE, RANGE)
 where
-    A: Tokenizer,
-    R: RangeBounds<usize>,
+    RANGE: RangeBounds<usize> + Clone;
+
+impl<RULE, TIMESRANGE> Tokenizer for RepeatRule<RULE, TIMESRANGE>
+where
+    RULE: Tokenizer,
+    TIMESRANGE: RangeBounds<usize> + Clone,
 {
-    fn check(&self, ctx: &mut Context) -> bool {
+    fn check(&self, ctx: &mut impl ContextLike) -> bool {
         for i in 0usize..translate_bound(self.1.end_bound()) {
             if !self.0.check(ctx) {
                 return self.1.contains(&i);
@@ -437,49 +438,51 @@ where
     }
 }
 
-const fn repeat<A, R>(rule: A, rng: R) -> RepeatRule<A, R>
+pub const fn repeat<RULE, RANGE>(rule: RULE, rng: RANGE) -> RepeatRule<RULE, RANGE>
 where
-    A: Tokenizer,
-    R: RangeBounds<usize>,
+    RULE: Tokenizer,
+    RANGE: RangeBounds<usize> + Clone,
 {
     RepeatRule(rule, rng)
 }
 
-const fn once<A>(rule: A) -> RepeatRule<A, impl RangeBounds<usize>>
+pub const fn once<RULE>(rule: RULE) -> RepeatRule<RULE, Range<usize>>
 where
-    A: Tokenizer,
+    RULE: Tokenizer,
 {
     repeat(rule, 1..1)
 }
 
-const fn optional<A>(rule: A) -> RepeatRule<A, impl RangeBounds<usize>>
+pub const fn optional<RULE>(rule: RULE) -> RepeatRule<RULE, Range<usize>>
 where
-    A: Tokenizer,
+    RULE: Tokenizer,
 {
     repeat(rule, 0..1)
 }
 
-const fn one_or_more<A>(rule: A) -> RepeatRule<A, RangeFrom<usize>>
+pub const fn one_or_more<RULE>(rule: RULE) -> RepeatRule<RULE, RangeFrom<usize>>
 where
-    A: Tokenizer,
+    RULE: Tokenizer,
 {
     repeat(rule, 1..)
 }
 
-const fn zero_or_more<A>(rule: A) -> RepeatRule<A, impl RangeBounds<usize>>
+pub const fn zero_or_more<RULE>(rule: RULE) -> RepeatRule<RULE, RangeFrom<usize>>
 where
-    A: Tokenizer,
+    RULE: Tokenizer,
 {
     repeat(rule, 0..)
 }
 
-pub struct CheckCharRule<A>(A);
+#[derive(Copy, Clone)]
 
-impl<A> Tokenizer for CheckCharRule<A>
+pub struct CheckCharRule<VALIDATOR>(VALIDATOR);
+
+impl<VALIDATOR> Tokenizer for CheckCharRule<VALIDATOR>
 where
-    A: Fn(char) -> bool,
+    VALIDATOR: Fn(char) -> bool + Copy,
 {
-    fn check(&self, ctx: &mut Context) -> bool {
+    fn check(&self, ctx: &mut impl ContextLike) -> bool {
         let start = ctx.snapshot();
         if let Some(ch) = ctx.next() {
             if self.0(ch) {
@@ -493,20 +496,22 @@ where
 
 type CharFunction = fn(char) -> bool;
 
-pub const fn check_char<A>(f: A) -> CheckCharRule<A>
+pub const fn check_char<VALIDATOR>(function: VALIDATOR) -> CheckCharRule<VALIDATOR>
 where
-    A: Fn(char) -> bool,
+    VALIDATOR: Fn(char) -> bool,
 {
-    CheckCharRule(f)
+    CheckCharRule(function)
 }
 
-struct CaptureRule<A>(&'static str, A);
+#[derive(Copy, Clone)]
 
-impl<A> Tokenizer for CaptureRule<A>
+pub struct CaptureRule<RULE>(&'static str, RULE);
+
+impl<RULE> Tokenizer for CaptureRule<RULE>
 where
-    A: Tokenizer,
+    RULE: Tokenizer,
 {
-    fn check(&self, ctx: &mut Context) -> bool {
+    fn check(&self, ctx: &mut impl ContextLike) -> bool {
         let start = ctx.snapshot();
         if self.1.check(ctx) {
             ctx.call_capture_callback(self.0, start);
@@ -517,88 +522,130 @@ where
     }
 }
 
-pub const fn capture<A>(str: &'static str, r: A) -> CaptureRule<A>
+pub const fn capture<RULE>(str: &'static str, rule: RULE) -> CaptureRule<RULE>
 where
-    A: Tokenizer,
+    RULE: Tokenizer,
 {
-    CaptureRule(str, r)
+    CaptureRule(str, rule)
 }
 
-//const SMALL_ALPHABET: InRangeRule<RangeInclusive<char>> = in_range('a'..='z');
 pub const SMALL_ALPHABET: CheckCharRule<CharFunction> = check_char(char::is_lowercase);
-
 pub const CAPITAL_ALPHABET: CheckCharRule<CharFunction> = check_char(char::is_uppercase);
-
 pub const DIGIT: CheckCharRule<CharFunction> = check_char(|c| char::is_digit(c, 10));
-
 pub const ALPHABET: OrRule<CheckCharRule<CharFunction>, CheckCharRule<CharFunction>> =
     or(SMALL_ALPHABET, CAPITAL_ALPHABET);
-
-type AlphabetRule = OrRule<
+pub const ALPHANUMERIC: OrRule<
     OrRule<CheckCharRule<CharFunction>, CheckCharRule<CharFunction>>,
     CheckCharRule<CharFunction>,
->;
-
-pub const ALPHANUMERIC: AlphabetRule = or(ALPHABET, DIGIT);
-
+> = or(ALPHABET, DIGIT);
 pub const SYMBOL: NotRule<
     OrRule<
         OrRule<CheckCharRule<CharFunction>, CheckCharRule<CharFunction>>,
         CheckCharRule<CharFunction>,
     >,
 > = not(ALPHANUMERIC);
-
 pub const WHITESPACE: CheckCharRule<CharFunction> = check_char(char::is_whitespace);
-
 pub const WORD: RepeatRule<
     OrRule<CheckCharRule<fn(char) -> bool>, CheckCharRule<fn(char) -> bool>>,
-    std::ops::RangeFrom<usize>,
+    RangeFrom<usize>,
 > = one_or_more(ALPHABET);
 
-fn check<A>(str: &str, a: A) -> bool
+pub fn check<RULE>(str: &str, rule: RULE) -> bool
 where
-    A: Tokenizer,
+    RULE: Tokenizer,
 {
-    let mut ctx = Context::from(str);
-    a.check(&mut ctx)
+    let mut ctx = default_context(str);
+    rule.check(&mut ctx)
 }
 
-fn match_callback<'a, A, F>(str: &'a str, a: A, fun: F) -> bool
+pub fn match_callback<'inputstr, RULE, CALLBACK>(
+    inputstr: &'inputstr str,
+    rule: RULE,
+    callback: CALLBACK,
+) -> bool
 where
-    A: Tokenizer,
-    F: FnMut(&'a str, &'a str) + 'a,
+    RULE: Tokenizer,
+    CALLBACK: FnMut(&'static str, &'inputstr str),
 {
-    let mut ctx = Context::from(str);
-    ctx.add_capture_callback(fun);
-    a.check(&mut ctx)
+    let mut ctx = MatchContext::new(inputstr, callback);
+    rule.check(&mut ctx)
+}
+
+pub struct FindIterator<'input, RULE> {
+    ctx: MatchContext<'input, fn(&str, &str)>,
+    rule: RULE,
+}
+
+impl<'inputstr, RULE> FindIterator<'inputstr, RULE>
+where
+    RULE: Tokenizer,
+{
+    fn new(str: &'inputstr str, rule: RULE) -> Self {
+        FindIterator {
+            ctx: MatchContext::new(str, empty_callback),
+            rule,
+        }
+    }
+}
+
+impl<'inputstr, RULE> Iterator for FindIterator<'inputstr, RULE>
+where
+    RULE: Tokenizer,
+{
+    type Item = &'inputstr str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.rule.find(&mut self.ctx)
+    }
+}
+
+pub fn find<RULE>(str: &str, rule: RULE) -> FindIterator<'_, RULE>
+where
+    RULE: Tokenizer,
+{
+    FindIterator::new(str, rule)
+}
+
+pub fn replace<RULE>(str: &str, rule: RULE, repl: &str) -> String
+where
+    RULE: Tokenizer,
+{
+    let mut ret = String::with_capacity(str.len());
+    let mut ctx = default_context(str);
+    let mut start = str;
+    while let Some(s) = rule.find(&mut ctx) {
+        let slice =
+            get_slice_between_slices(start, s).expect("It will be so strange to crash here");
+        ret.push_str(slice);
+        ret.push_str(repl);
+        start = ctx.snapshot().as_str();
+    }
+    ret.push_str(start);
+    ret
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
 
     #[test]
     fn test_context_next() {
         let l = "ooo";
         l.chars().next();
-        let mut con = Context::from("Osama");
-
+        let mut con = default_context("Osama");
         assert_eq!(con.next(), Some('O'));
-
         assert_eq!(con.next(), Some('s'));
-
         assert_eq!(con.next(), Some('a'));
-
         assert_eq!(con.next(), Some('m'));
-
         assert_eq!(con.next(), Some('a'));
-
         assert_eq!(con.next(), None);
     }
 
     #[test]
     fn test_exact() {
-        let mut con = Context::from("Osama");
+        let mut con = default_context("Osama");
         assert!(exact("O").check(&mut con));
         assert!(exact("s").check(&mut con));
         assert!(exact("a").check(&mut con));
@@ -609,7 +656,7 @@ mod tests {
 
     #[test]
     fn test_seq() {
-        let mut con = Context::from("Osama");
+        let mut con = default_context("Osama");
         assert!(!seq!(exact("O"), exact("k")).check(&mut con));
         assert!(seq!(exact("O"), exact("s")).check(&mut con));
         let x = seq!(exact("a"), END);
@@ -652,14 +699,57 @@ mod tests {
     #[test]
 
     fn test_capture() {
-        let mut k = vec![];
+        let mut k = HashMap::new();
         match_callback(
             "Osama",
             seq!(capture("1", within("GONE")), capture("2", exact("sama"))),
-            |x, y| {
-                println!("{x:?} {y:?}");
-                k.push(y.to_owned());
+            |key, token| {
+                k.insert(key, token.to_owned());
             },
         );
+        println!("{:?}", k);
     }
+
+    #[test]
+    fn test_find() {
+        let mut ctx = default_context("xxxxxOsamaxxxxxCatxx");
+        assert_eq!(exact("Osama").find(&mut ctx), Some("Osama"));
+        assert_eq!(exact("Osama").find(&mut ctx), None);
+        assert_eq!(exact("Cat").find(&mut ctx), Some("Cat"));
+        assert_eq!(exact("Cat").find(&mut ctx), None);
+    }
+
+    #[test]
+    fn test_find_iter() {
+        let mut it = find(
+            "xxxxxOsamaOsamaxxDogxxxCatxxCat",
+            or!(exact("Osama"), exact("Cat")),
+        );
+        assert_eq!(it.next(), Some("Osama"));
+        assert_eq!(it.next(), Some("Osama"));
+        assert_eq!(it.next(), Some("Cat"));
+        assert_eq!(it.next(), Some("Cat"));
+        assert_eq!(it.next(), None);
+    }
+
+    #[test]
+    fn test_replace() {
+        let it = replace(
+            "xxxxxOsamaOsamaxxDogxxxCatxxCatxx",
+            or!(exact("Osama"), exact("Cat")),
+            "AAA",
+        );
+
+        assert_eq!(it, "xxxxxAAAAAAxxDogxxxAAAxxAAAxx".to_owned());
+        let it = replace(
+            "xxxxxOsamaOsamaxxDogxxxCatxxCatxx",
+            or!(exact("Osama"), exact("Cat")),
+            "",
+        );
+
+        assert_eq!(it, "xxxxxxxDogxxxxxxx".to_owned());
+    }
+
+    #[test]
+    fn test_recursive() {}
 }
