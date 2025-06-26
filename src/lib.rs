@@ -1,22 +1,20 @@
-#![allow(clippy::type_complexity)]
+//#![allow(clippy::type_complexity)]
+#![allow(unused_macros)]
 
 use std::{
-    cell::RefCell,
     cmp::Ordering,
     ops::{Bound, Range, RangeBounds, RangeFrom},
-    rc::Rc,
     slice,
     str::{self, Chars},
 };
 
-pub trait ContextLike {
-    type SnapshotType;
+pub trait ContextLike<'input> {
+    const HAS_CAPTURE_CALLBACK: bool;
     fn next(&mut self) -> Option<char>;
     fn previous(&mut self) -> Option<char>;
-    fn snapshot(&self) -> Self::SnapshotType;
-    fn restore(&mut self, pos: Self::SnapshotType);
-    fn call_capture_callback(&mut self, key: &'static str, start: Self::SnapshotType);
-    fn compare_snapshot(&self, str1: &Self::SnapshotType) -> Option<Ordering>;
+    fn snapshot(&self) -> Chars<'input>;
+    fn restore(&mut self, pos: Chars<'input>);
+    fn call_capture_callback(&mut self, key: &'static str, start: Chars<'input>);
 }
 
 fn get_slice_between_slices<'caller_scope>(
@@ -39,38 +37,18 @@ fn get_slice_between_slices<'caller_scope>(
     }
 }
 
-pub struct MatchContext<'source, CALLBACK>
-where
-    CALLBACK: FnMut(&'static str, &'source str),
-{
+pub struct DefaultContext<'source> {
     iter: Chars<'source>,
-    capture_callback: CALLBACK,
 }
 
-impl<'source, CALLBACK> MatchContext<'source, CALLBACK>
-where
-    CALLBACK: FnMut(&'static str, &'source str),
-{
-    pub fn new(text: &'source str, cb: CALLBACK) -> Self {
-        Self {
-            iter: text.chars(),
-            capture_callback: cb,
-        }
+impl<'source> DefaultContext<'source> {
+    pub fn new(text: &'source str) -> Self {
+        Self { iter: text.chars() }
     }
 }
 
-fn empty_callback(_: &str, _: &str) {}
-
-#[inline]
-fn default_context(text: &str) -> impl ContextLike<SnapshotType = Chars> {
-    MatchContext::new(text, empty_callback)
-}
-
-impl<'input, CALLBACK> ContextLike for MatchContext<'input, CALLBACK>
-where
-    CALLBACK: FnMut(&'static str, &'input str),
-{
-    type SnapshotType = Chars<'input>;
+impl<'inputstring> ContextLike<'inputstring> for DefaultContext<'inputstring> {
+    const HAS_CAPTURE_CALLBACK: bool = false;
 
     fn next(&mut self) -> Option<char> {
         self.iter.next()
@@ -80,36 +58,89 @@ where
         self.iter.next_back()
     }
 
-    fn snapshot(&self) -> Self::SnapshotType {
+    fn snapshot(&self) -> Chars<'inputstring> {
         self.iter.clone()
     }
 
-    fn restore(&mut self, pos: Self::SnapshotType) {
+    fn restore(&mut self, pos: Chars<'inputstring>) {
         self.iter = pos;
     }
 
-    fn call_capture_callback(&mut self, key: &'static str, start: Self::SnapshotType) {
-        let slice = get_slice_between_slices(start.as_str(), self.iter.as_str());
-        if let Some(slice) = slice {
-            (self.capture_callback)(key, slice);
+    fn call_capture_callback(&mut self, _: &'static str, _: Chars<'inputstring>) {
+        unreachable!()
+    }
+}
+
+#[inline]
+fn default_context(text: &str) -> impl ContextLike<'_> + '_ {
+    DefaultContext::new(text)
+}
+
+fn compare_snapshot(this: &Chars, str1: &Chars) -> Option<Ordering> {
+    let str1 = str1.as_str();
+    let str2 = this.as_str();
+    let s1 = str1.as_ptr();
+    let s2 = str2.as_ptr();
+
+    unsafe {
+        let s1_end = s1.add(str1.len());
+        let s2_end = s2.add(str2.len());
+
+        if !(s1..=s1_end).contains(&s2) && !(s2..=s2_end).contains(&s1) {
+            return None;
+        }
+
+        Some(s1.cmp(&s2))
+    }
+}
+
+pub struct MatchContext<'source, CALLBACK>
+where
+    CALLBACK: FnMut(&'static str, &'source str),
+{
+    inner_ctx: DefaultContext<'source>,
+    capture_callback: CALLBACK,
+}
+
+impl<'source, CALLBACK> MatchContext<'source, CALLBACK>
+where
+    CALLBACK: FnMut(&'static str, &'source str),
+{
+    pub fn new(text: &'source str, cb: CALLBACK) -> Self {
+        Self {
+            inner_ctx: DefaultContext::new(text),
+            capture_callback: cb,
         }
     }
+}
 
-    fn compare_snapshot(&self, str1: &Self::SnapshotType) -> Option<Ordering> {
-        let str1 = str1.as_str();
-        let str2 = self.iter.as_str();
-        let s1 = str1.as_ptr();
-        let s2 = str2.as_ptr();
+impl<'inputstring, CALLBACK> ContextLike<'inputstring> for MatchContext<'inputstring, CALLBACK>
+where
+    CALLBACK: FnMut(&'static str, &'inputstring str),
+{
+    const HAS_CAPTURE_CALLBACK: bool = true;
 
-        unsafe {
-            let s1_end = s1.add(str1.len());
-            let s2_end = s2.add(str2.len());
+    fn next(&mut self) -> Option<char> {
+        self.inner_ctx.next()
+    }
 
-            if !(s1..=s1_end).contains(&s2) && !(s2..=s2_end).contains(&s1) {
-                return None;
-            }
+    fn previous(&mut self) -> Option<char> {
+        self.inner_ctx.previous()
+    }
 
-            Some(s1.cmp(&s2))
+    fn snapshot(&self) -> Chars<'inputstring> {
+        self.inner_ctx.snapshot()
+    }
+
+    fn restore(&mut self, pos: Chars<'inputstring>) {
+        self.inner_ctx.restore(pos);
+    }
+
+    fn call_capture_callback(&mut self, key: &'static str, start: Chars<'inputstring>) {
+        let point = self.snapshot();
+        let slice = get_slice_between_slices(start.as_str(), point.as_str());
+        if let Some(slice) = slice {
+            (self.capture_callback)(key, slice);
         }
     }
 }
@@ -127,11 +158,13 @@ pub trait Tokenizer: Clone
 where
     Self: Sized,
 {
-    fn check(&self, ctx: &mut impl ContextLike) -> bool;
+    fn check<'callerscope, CONTEXT>(&self, ctx: &mut CONTEXT) -> bool
+    where
+        CONTEXT: ContextLike<'callerscope>;
 
     fn find<'callerscope>(
         &self,
-        ctx: &mut impl ContextLike<SnapshotType = Chars<'callerscope>>,
+        ctx: &mut impl ContextLike<'callerscope>,
     ) -> Option<&'callerscope str> {
         let init = ctx.snapshot();
         if zero_or_more(and(ANY, not(self.clone()))).check(ctx) {
@@ -172,7 +205,10 @@ where
 pub struct AnyRule;
 
 impl Tokenizer for AnyRule {
-    fn check(&self, ctx: &mut impl ContextLike) -> bool {
+    fn check<'callerscope, CONTEXT>(&self, ctx: &mut CONTEXT) -> bool
+    where
+        CONTEXT: ContextLike<'callerscope>,
+    {
         ctx.next().is_some()
     }
 }
@@ -184,7 +220,10 @@ pub const ANY: AnyRule = AnyRule;
 pub struct IsRule<'pattern>(&'pattern str);
 
 impl Tokenizer for IsRule<'_> {
-    fn check(&self, ctx: &mut impl ContextLike) -> bool {
+    fn check<'callerscope, CONTEXT>(&self, ctx: &mut CONTEXT) -> bool
+    where
+        CONTEXT: ContextLike<'callerscope>,
+    {
         let start = ctx.snapshot();
         for chpat in self.0.chars() {
             if let Some(chstr) = ctx.next() {
@@ -200,7 +239,7 @@ impl Tokenizer for IsRule<'_> {
     }
 }
 
-pub const fn exact(chr: &str) -> IsRule {
+pub const fn exact(chr: &str) -> IsRule<'_> {
     IsRule(chr)
 }
 
@@ -208,7 +247,10 @@ pub const fn exact(chr: &str) -> IsRule {
 pub struct InRule<'pattern>(&'pattern str);
 
 impl Tokenizer for InRule<'_> {
-    fn check(&self, ctx: &mut impl ContextLike) -> bool {
+    fn check<'callerscope, CONTEXT>(&self, ctx: &mut CONTEXT) -> bool
+    where
+        CONTEXT: ContextLike<'callerscope>,
+    {
         let start = ctx.snapshot();
         if let Some(ch) = ctx.next() {
             if self.0.contains(ch) {
@@ -220,7 +262,7 @@ impl Tokenizer for InRule<'_> {
     }
 }
 
-pub const fn within(set: &str) -> InRule {
+pub const fn within(set: &str) -> InRule<'_> {
     InRule(set)
 }
 
@@ -232,7 +274,10 @@ where
     LEFT: Tokenizer,
     RIGHT: Tokenizer,
 {
-    fn check(&self, ctx: &mut impl ContextLike) -> bool {
+    fn check<'callerscope, CONTEXT>(&self, ctx: &mut CONTEXT) -> bool
+    where
+        CONTEXT: ContextLike<'callerscope>,
+    {
         let start = ctx.snapshot();
         if self.0.check(ctx) && self.1.check(ctx) {
             true
@@ -255,7 +300,10 @@ where
 pub struct EndRule;
 
 impl Tokenizer for EndRule {
-    fn check(&self, ctx: &mut impl ContextLike) -> bool {
+    fn check<'callerscope, CONTEXT>(&self, ctx: &mut CONTEXT) -> bool
+    where
+        CONTEXT: ContextLike<'callerscope>,
+    {
         let start = ctx.snapshot();
         if ctx.next().is_some() {
             ctx.restore(start);
@@ -271,7 +319,10 @@ pub const END: EndRule = EndRule;
 pub struct BeginRule;
 
 impl Tokenizer for BeginRule {
-    fn check(&self, ctx: &mut impl ContextLike) -> bool {
+    fn check<'callerscope, CONTEXT>(&self, ctx: &mut CONTEXT) -> bool
+    where
+        CONTEXT: ContextLike<'callerscope>,
+    {
         let start = ctx.snapshot();
         if ctx.previous().is_some() {
             ctx.restore(start);
@@ -290,7 +341,10 @@ impl<CHARRANGE> Tokenizer for InRangeRule<CHARRANGE>
 where
     CHARRANGE: RangeBounds<char> + Clone,
 {
-    fn check(&self, ctx: &mut impl ContextLike) -> bool {
+    fn check<'callerscope, CONTEXT>(&self, ctx: &mut CONTEXT) -> bool
+    where
+        CONTEXT: ContextLike<'callerscope>,
+    {
         let start = ctx.snapshot();
         if let Some(ch) = ctx.next() {
             self.0.contains(&ch)
@@ -316,7 +370,10 @@ where
     LEFT: Tokenizer,
     RIGHT: Tokenizer,
 {
-    fn check(&self, ctx: &mut impl ContextLike) -> bool {
+    fn check<'callerscope, CONTEXT>(&self, ctx: &mut CONTEXT) -> bool
+    where
+        CONTEXT: ContextLike<'callerscope>,
+    {
         let start = ctx.snapshot();
         if self.0.check(ctx) || self.1.check(ctx) {
             return true;
@@ -351,13 +408,16 @@ where
     LEFT: Tokenizer,
     RIGHT: Tokenizer,
 {
-    fn check(&self, ctx: &mut impl ContextLike) -> bool {
+    fn check<'callerscope, CONTEXT>(&self, ctx: &mut CONTEXT) -> bool
+    where
+        CONTEXT: ContextLike<'callerscope>,
+    {
         let start = ctx.snapshot();
         if self.0.check(ctx) {
             let first = ctx.snapshot();
             ctx.restore(start);
             if self.1.check(ctx) {
-                if let Some(Ordering::Greater) = ctx.compare_snapshot(&first) {
+                if let Some(Ordering::Greater) = compare_snapshot(&ctx.snapshot(), &first) {
                     ctx.restore(first);
                 }
                 return true;
@@ -392,7 +452,10 @@ impl<RULE> Tokenizer for NotRule<RULE>
 where
     RULE: Tokenizer,
 {
-    fn check(&self, ctx: &mut impl ContextLike) -> bool {
+    fn check<'callerscope, CONTEXT>(&self, ctx: &mut CONTEXT) -> bool
+    where
+        CONTEXT: ContextLike<'callerscope>,
+    {
         let start = ctx.snapshot();
         if self.0.check(ctx) {
             ctx.restore(start);
@@ -414,7 +477,7 @@ const fn translate_bound(bounds: Bound<&usize>) -> usize {
     match bounds {
         Bound::Excluded(0) => 0,
         Bound::Excluded(x) => *x - 1,
-        Bound::Unbounded => 1000,
+        Bound::Unbounded => usize::MAX,
         Bound::Included(x) => *x,
     }
 }
@@ -428,7 +491,10 @@ where
     RULE: Tokenizer,
     TIMESRANGE: RangeBounds<usize> + Clone,
 {
-    fn check(&self, ctx: &mut impl ContextLike) -> bool {
+    fn check<'callerscope, CONTEXT>(&self, ctx: &mut CONTEXT) -> bool
+    where
+        CONTEXT: ContextLike<'callerscope>,
+    {
         for i in 0usize..translate_bound(self.1.end_bound()) {
             if !self.0.check(ctx) {
                 return self.1.contains(&i);
@@ -450,7 +516,7 @@ pub const fn once<RULE>(rule: RULE) -> RepeatRule<RULE, Range<usize>>
 where
     RULE: Tokenizer,
 {
-    repeat(rule, 1..1)
+    repeat(rule, 1..2)
 }
 
 pub const fn optional<RULE>(rule: RULE) -> RepeatRule<RULE, Range<usize>>
@@ -482,7 +548,10 @@ impl<VALIDATOR> Tokenizer for CheckCharRule<VALIDATOR>
 where
     VALIDATOR: Fn(char) -> bool + Copy,
 {
-    fn check(&self, ctx: &mut impl ContextLike) -> bool {
+    fn check<'callerscope, CONTEXT>(&self, ctx: &mut CONTEXT) -> bool
+    where
+        CONTEXT: ContextLike<'callerscope>,
+    {
         let start = ctx.snapshot();
         if let Some(ch) = ctx.next() {
             if self.0(ch) {
@@ -511,10 +580,15 @@ impl<RULE> Tokenizer for CaptureRule<RULE>
 where
     RULE: Tokenizer,
 {
-    fn check(&self, ctx: &mut impl ContextLike) -> bool {
+    fn check<'callerscope, CONTEXT>(&self, ctx: &mut CONTEXT) -> bool
+    where
+        CONTEXT: ContextLike<'callerscope>,
+    {
         let start = ctx.snapshot();
         if self.1.check(ctx) {
-            ctx.call_capture_callback(self.0, start);
+            if CONTEXT::HAS_CAPTURE_CALLBACK {
+                ctx.call_capture_callback(self.0, start);
+            }
             return true;
         }
         ctx.restore(start);
@@ -529,26 +603,30 @@ where
     CaptureRule(str, rule)
 }
 
+type Symbol = NotRule<
+    OrRule<
+        OrRule<CheckCharRule<CharFunction>, CheckCharRule<CharFunction>>,
+        CheckCharRule<CharFunction>,
+    >,
+>;
+type Word = RepeatRule<
+    OrRule<CheckCharRule<fn(char) -> bool>, CheckCharRule<fn(char) -> bool>>,
+    RangeFrom<usize>,
+>;
+type Alphanumeric = OrRule<
+    OrRule<CheckCharRule<CharFunction>, CheckCharRule<CharFunction>>,
+    CheckCharRule<CharFunction>,
+>;
+
 pub const SMALL_ALPHABET: CheckCharRule<CharFunction> = check_char(char::is_lowercase);
 pub const CAPITAL_ALPHABET: CheckCharRule<CharFunction> = check_char(char::is_uppercase);
 pub const DIGIT: CheckCharRule<CharFunction> = check_char(|c| char::is_digit(c, 10));
 pub const ALPHABET: OrRule<CheckCharRule<CharFunction>, CheckCharRule<CharFunction>> =
     or(SMALL_ALPHABET, CAPITAL_ALPHABET);
-pub const ALPHANUMERIC: OrRule<
-    OrRule<CheckCharRule<CharFunction>, CheckCharRule<CharFunction>>,
-    CheckCharRule<CharFunction>,
-> = or(ALPHABET, DIGIT);
-pub const SYMBOL: NotRule<
-    OrRule<
-        OrRule<CheckCharRule<CharFunction>, CheckCharRule<CharFunction>>,
-        CheckCharRule<CharFunction>,
-    >,
-> = not(ALPHANUMERIC);
+pub const ALPHANUMERIC: Alphanumeric = or(ALPHABET, DIGIT);
+pub const SYMBOL: Symbol = not(ALPHANUMERIC);
 pub const WHITESPACE: CheckCharRule<CharFunction> = check_char(char::is_whitespace);
-pub const WORD: RepeatRule<
-    OrRule<CheckCharRule<fn(char) -> bool>, CheckCharRule<fn(char) -> bool>>,
-    RangeFrom<usize>,
-> = one_or_more(ALPHABET);
+pub const WORD: Word = one_or_more(ALPHABET);
 
 pub fn check<RULE>(str: &str, rule: RULE) -> bool
 where
@@ -572,7 +650,7 @@ where
 }
 
 pub struct FindIterator<'input, RULE> {
-    ctx: MatchContext<'input, fn(&str, &str)>,
+    ctx: DefaultContext<'input>,
     rule: RULE,
 }
 
@@ -582,7 +660,7 @@ where
 {
     fn new(str: &'inputstr str, rule: RULE) -> Self {
         FindIterator {
-            ctx: MatchContext::new(str, empty_callback),
+            ctx: DefaultContext::new(str),
             rule,
         }
     }
@@ -707,7 +785,7 @@ mod tests {
                 k.insert(key, token.to_owned());
             },
         );
-        println!("{:?}", k);
+        println!("{k:?}");
     }
 
     #[test]
