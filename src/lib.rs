@@ -6,7 +6,7 @@
 use std::{
     cmp::Ordering,
     collections::HashMap,
-    ops::{Bound, Range, RangeBounds, RangeFrom},
+    ops::{Add, Bound, Mul, Not, Range, RangeBounds, RangeFrom},
     slice,
     str::{self, Chars},
 };
@@ -18,7 +18,7 @@ macro_rules! seq {
       $e
     };
     ($e1:expr, $($e2:expr),+) => {
-        SeqRule( $e1 , seq!( $( $e2 ),+ ) )
+        Rule(SeqRule( $e1.0 , seq!( $( $e2 ),+ ).0 ))
     }
 }
 
@@ -28,7 +28,7 @@ macro_rules! and {
     };
 
     ($e1:expr, $($e2:expr),+) => {
-        AndRule($e1, and!( $( $e2 ),+ ) )
+        and($e1, and!( $( $e2 ),+ ) )
     }
 }
 
@@ -37,7 +37,51 @@ macro_rules! or {
         $e
     };
     ($e1:expr, $($e2:expr),+) => {
-        OrRule($e1, or!( $( $e2 ),+ ) )
+        or($e1, or!( $( $e2 ),+ ) )
+    }
+}
+
+#[derive(Copy, Clone)]
+struct Rule<T: Tokenizer>(T);
+
+impl<T: Tokenizer> Rule<T> {
+    fn check(&self, ctx: &mut Context) -> bool {
+        self.0.check(ctx)
+    }
+
+    fn find<'callerscope>(&self, ctx: &mut Context<'callerscope>) -> Option<&'callerscope str> {
+        let init = ctx.snapshot();
+        if until(self.clone()).check(ctx) {
+            let start = ctx.snapshot();
+            if self.check(ctx) {
+                let end = ctx.snapshot();
+                return get_slice_between_slices(start.as_str(), end.as_str());
+            }
+        }
+        ctx.restore(init);
+        None
+    }
+
+    fn then<RULE>(self, other: Rule<RULE>) -> Rule<SeqRule<T, RULE>>
+    where
+        RULE: Tokenizer,
+    {
+        seq!(self, other)
+    }
+
+    fn maybe(self) -> Rule<RepeatRule<T, Range<usize>>> {
+        optional(self)
+    }
+
+    fn not(self) -> Rule<NotRule<T>> {
+        not(self)
+    }
+
+    fn or<RULE>(self, other: Rule<RULE>) -> Rule<OrRule<T, RULE>>
+    where
+        RULE: Tokenizer,
+    {
+        or!(self, other)
     }
 }
 
@@ -126,41 +170,6 @@ where
     Self: Sized,
 {
     fn check(&self, ctx: &mut Context) -> bool;
-
-    fn find<'callerscope>(&self, ctx: &mut Context<'callerscope>) -> Option<&'callerscope str> {
-        let init = ctx.snapshot();
-        if until(self.clone()).check(ctx) {
-            let start = ctx.snapshot();
-            if self.check(ctx) {
-                let end = ctx.snapshot();
-                return get_slice_between_slices(start.as_str(), end.as_str());
-            }
-        }
-        ctx.restore(init);
-        None
-    }
-
-    fn then<RULE>(self, other: RULE) -> SeqRule<Self, RULE>
-    where
-        RULE: Tokenizer,
-    {
-        seq!(self, other)
-    }
-
-    fn maybe(self) -> RepeatRule<Self, Range<usize>> {
-        optional(self)
-    }
-
-    fn not(self) -> NotRule<Self> {
-        not(self)
-    }
-
-    fn or<RULE>(self, other: RULE) -> OrRule<Self, RULE>
-    where
-        RULE: Tokenizer,
-    {
-        or!(self, other)
-    }
 }
 
 #[derive(Copy, Clone)]
@@ -172,7 +181,7 @@ impl Tokenizer for AnyRule {
     }
 }
 
-pub const ANY: AnyRule = AnyRule;
+pub const ANY: Rule<AnyRule> = Rule(AnyRule);
 
 #[derive(Clone)]
 
@@ -195,8 +204,8 @@ impl Tokenizer for IsRule<'_> {
     }
 }
 
-pub const fn exact(chr: &str) -> IsRule<'_> {
-    IsRule(chr)
+pub const fn exact(chr: &str) -> Rule<IsRule<'_>> {
+    Rule(IsRule(chr))
 }
 
 #[derive(Clone)]
@@ -215,11 +224,11 @@ impl Tokenizer for InRule<'_> {
     }
 }
 
-const fn within(set: &str) -> InRule<'_> {
-    InRule(set)
+const fn within(set: &str) -> Rule<InRule<'_>> {
+    Rule(InRule(set))
 }
 
-const fn without(set: &str) -> RepeatRule<AndRule<AnyRule, NotRule<InRule<'_>>>, RangeFrom<usize>> {
+fn without(set: &str) -> Rule<RepeatRule<AndRule<AnyRule, NotRule<InRule<'_>>>, RangeFrom<usize>>> {
     until(within(set))
 }
 
@@ -256,7 +265,7 @@ impl Tokenizer for EndRule {
     }
 }
 
-const END: EndRule = EndRule;
+const END: Rule<EndRule> = Rule(EndRule);
 
 #[derive(Clone)]
 pub struct BeginRule;
@@ -272,7 +281,7 @@ impl Tokenizer for BeginRule {
     }
 }
 
-const BEGIN: BeginRule = BeginRule;
+const BEGIN: Rule<BeginRule> = Rule(BeginRule);
 
 #[derive(Clone)]
 pub struct InRangeRule<CHARRANGE>(CHARRANGE);
@@ -292,11 +301,11 @@ where
     }
 }
 
-const fn in_range<RANGE>(range: RANGE) -> InRangeRule<RANGE>
+const fn in_range<RANGE>(range: RANGE) -> Rule<InRangeRule<RANGE>>
 where
-    RANGE: RangeBounds<char>,
+    RANGE: RangeBounds<char> + Clone,
 {
-    InRangeRule(range)
+    Rule(InRangeRule(range))
 }
 
 #[derive(Clone)]
@@ -315,6 +324,17 @@ where
         ctx.restore(start);
         false
     }
+}
+
+fn or<LEFT, RIGHT>(
+    Rule { 0: left }: Rule<LEFT>,
+    Rule { 0: right }: Rule<RIGHT>,
+) -> Rule<OrRule<LEFT, RIGHT>>
+where
+    LEFT: Tokenizer,
+    RIGHT: Tokenizer,
+{
+    Rule(OrRule(left, right))
 }
 
 #[derive(Clone)]
@@ -343,6 +363,17 @@ where
     }
 }
 
+fn and<LEFT, RIGHT>(
+    Rule { 0: left }: Rule<LEFT>,
+    Rule { 0: right }: Rule<RIGHT>,
+) -> Rule<AndRule<LEFT, RIGHT>>
+where
+    LEFT: Tokenizer,
+    RIGHT: Tokenizer,
+{
+    Rule(AndRule(left, right))
+}
+
 #[derive(Clone)]
 pub struct NotRule<RULE>(RULE);
 
@@ -361,11 +392,11 @@ where
     }
 }
 
-const fn not<RULE>(rule: RULE) -> NotRule<RULE>
+fn not<RULE>(Rule { 0: rule }: Rule<RULE>) -> Rule<NotRule<RULE>>
 where
     RULE: Tokenizer,
 {
-    NotRule(rule)
+    Rule(NotRule(rule))
 }
 
 const fn translate_bound(bounds: Bound<&usize>) -> usize {
@@ -396,43 +427,45 @@ where
     }
 }
 
-const fn repeat<RULE, RANGE>(rule: RULE, rng: RANGE) -> RepeatRule<RULE, RANGE>
+fn repeat<RULE, RANGE>(Rule { 0: rule }: Rule<RULE>, rng: RANGE) -> Rule<RepeatRule<RULE, RANGE>>
 where
     RULE: Tokenizer,
     RANGE: RangeBounds<usize> + Clone,
 {
-    RepeatRule(rule, rng)
+    Rule(RepeatRule(rule, rng))
 }
 
-const fn once<RULE>(rule: RULE) -> RepeatRule<RULE, Range<usize>>
+fn once<RULE>(rule: Rule<RULE>) -> Rule<RepeatRule<RULE, Range<usize>>>
 where
     RULE: Tokenizer,
 {
     repeat(rule, 1..2)
 }
 
-const fn optional<RULE>(rule: RULE) -> RepeatRule<RULE, Range<usize>>
+fn optional<RULE>(rule: Rule<RULE>) -> Rule<RepeatRule<RULE, Range<usize>>>
 where
     RULE: Tokenizer,
 {
     repeat(rule, 0..1)
 }
 
-const fn one_or_more<RULE>(rule: RULE) -> RepeatRule<RULE, RangeFrom<usize>>
+fn one_or_more<RULE>(rule: Rule<RULE>) -> Rule<RepeatRule<RULE, RangeFrom<usize>>>
 where
     RULE: Tokenizer,
 {
     repeat(rule, 1..)
 }
 
-const fn zero_or_more<RULE>(rule: RULE) -> RepeatRule<RULE, RangeFrom<usize>>
+fn zero_or_more<RULE>(rule: Rule<RULE>) -> Rule<RepeatRule<RULE, RangeFrom<usize>>>
 where
     RULE: Tokenizer,
 {
     repeat(rule, 0..)
 }
 
-const fn until<RULE>(rule: RULE) -> RepeatRule<AndRule<AnyRule, NotRule<RULE>>, RangeFrom<usize>>
+type ZeroOrMore<RULE> = Rule<RepeatRule<AndRule<AnyRule, NotRule<RULE>>, RangeFrom<usize>>>;
+
+fn until<RULE>(rule: Rule<RULE>) -> ZeroOrMore<RULE>
 where
     RULE: Tokenizer,
 {
@@ -461,11 +494,11 @@ where
 
 type CharFunction = fn(char) -> bool;
 
-const fn check_char<VALIDATOR>(function: VALIDATOR) -> CheckCharRule<VALIDATOR>
+fn check_char<VALIDATOR>(function: VALIDATOR) -> Rule<CheckCharRule<VALIDATOR>>
 where
-    VALIDATOR: Fn(char) -> bool,
+    VALIDATOR: Fn(char) -> bool + Clone + Copy,
 {
-    CheckCharRule(function)
+    Rule(CheckCharRule(function))
 }
 
 #[derive(Copy, Clone)]
@@ -487,14 +520,14 @@ where
     }
 }
 
-const fn named_capture<RULE>(str: &'static str, rule: RULE) -> CaptureRule<RULE>
+fn named_capture<RULE>(str: &'static str, Rule { 0: rule }: Rule<RULE>) -> Rule<CaptureRule<RULE>>
 where
     RULE: Tokenizer,
 {
-    CaptureRule(str, rule)
+    Rule(CaptureRule(str, rule))
 }
 
-const fn capture<RULE>(rule: RULE) -> CaptureRule<RULE>
+fn capture<RULE>(rule: Rule<RULE>) -> Rule<CaptureRule<RULE>>
 where
     RULE: Tokenizer,
 {
@@ -518,39 +551,47 @@ where
     }
 }
 
-const fn peek<RULE>(rule: RULE) -> PeekRule<RULE>
+fn peek<RULE>(Rule { 0: rule }: Rule<RULE>) -> Rule<PeekRule<RULE>>
 where
     RULE: Tokenizer,
 {
-    PeekRule(rule)
+    Rule(PeekRule(rule))
 }
 
-type Symbol = NotRule<
+type Symbol = Rule<
+    NotRule<
+        OrRule<
+            OrRule<CheckCharRule<CharFunction>, CheckCharRule<CharFunction>>,
+            CheckCharRule<CharFunction>,
+        >,
+    >,
+>;
+
+type Word = Rule<
+    RepeatRule<
+        OrRule<CheckCharRule<fn(char) -> bool>, CheckCharRule<fn(char) -> bool>>,
+        RangeFrom<usize>,
+    >,
+>;
+
+type Alphanumeric = Rule<
     OrRule<
         OrRule<CheckCharRule<CharFunction>, CheckCharRule<CharFunction>>,
         CheckCharRule<CharFunction>,
     >,
 >;
-type Word = RepeatRule<
-    OrRule<CheckCharRule<fn(char) -> bool>, CheckCharRule<fn(char) -> bool>>,
-    RangeFrom<usize>,
->;
-type Alphanumeric = OrRule<
-    OrRule<CheckCharRule<CharFunction>, CheckCharRule<CharFunction>>,
-    CheckCharRule<CharFunction>,
->;
 
-const SMALL_ALPHABET: CheckCharRule<CharFunction> = check_char(char::is_lowercase);
-const CAPITAL_ALPHABET: CheckCharRule<CharFunction> = check_char(char::is_uppercase);
-const DIGIT: CheckCharRule<CharFunction> = check_char(|c| char::is_digit(c, 10));
-const ALPHABET: OrRule<CheckCharRule<CharFunction>, CheckCharRule<CharFunction>> =
-    or!(SMALL_ALPHABET, CAPITAL_ALPHABET);
-const ALPHANUMERIC: Alphanumeric = or!(ALPHABET, DIGIT);
-const SYMBOL: Symbol = not(ALPHANUMERIC);
-const WHITESPACE: CheckCharRule<CharFunction> = check_char(char::is_whitespace);
-const WORD: Word = one_or_more(ALPHABET);
+const SMALL_ALPHABET: Rule<CheckCharRule<CharFunction>> = Rule(CheckCharRule(char::is_lowercase));
+const CAPITAL_ALPHABET: Rule<CheckCharRule<CharFunction>> = Rule(CheckCharRule(char::is_uppercase));
+const DIGIT: Rule<CheckCharRule<CharFunction>> = Rule(CheckCharRule(|c| char::is_digit(c, 10)));
+const ALPHABET: Rule<OrRule<CheckCharRule<CharFunction>, CheckCharRule<CharFunction>>> =
+    Rule(OrRule(SMALL_ALPHABET.0, CAPITAL_ALPHABET.0));
+const ALPHANUMERIC: Alphanumeric = Rule(OrRule(ALPHABET.0, DIGIT.0));
+const SYMBOL: Symbol = Rule(NotRule(ALPHANUMERIC.0));
+const WHITESPACE: Rule<CheckCharRule<CharFunction>> = Rule(CheckCharRule(char::is_whitespace));
+const WORD: Word = Rule(RepeatRule(ALPHABET.0, 1..));
 
-fn check<RULE>(str: &str, rule: RULE) -> bool
+fn check<RULE>(str: &str, rule: Rule<RULE>) -> bool
 where
     RULE: Tokenizer,
 {
@@ -558,16 +599,19 @@ where
     rule.check(&mut ctx)
 }
 
-pub struct FindIterator<'input, RULE> {
+pub struct FindIterator<'input, RULE>
+where
+    RULE: Tokenizer,
+{
     ctx: Context<'input>,
-    rule: RULE,
+    rule: Rule<RULE>,
 }
 
 impl<'inputstr, RULE> FindIterator<'inputstr, RULE>
 where
     RULE: Tokenizer,
 {
-    fn new(str: &'inputstr str, rule: RULE) -> Self {
+    fn new(str: &'inputstr str, rule: Rule<RULE>) -> Self {
         FindIterator {
             ctx: Context::new(str),
             rule,
@@ -586,14 +630,14 @@ where
     }
 }
 
-fn find_iterator<RULE>(str: &str, rule: RULE) -> FindIterator<'_, RULE>
+fn find_iterator<RULE>(str: &str, rule: Rule<RULE>) -> FindIterator<'_, RULE>
 where
     RULE: Tokenizer,
 {
     FindIterator::new(str, rule)
 }
 
-fn replace<RULE>(str: &str, rule: RULE, repl: &str) -> String
+fn replace<RULE>(str: &str, rule: Rule<RULE>, repl: &str) -> String
 where
     RULE: Tokenizer,
 {
@@ -616,18 +660,130 @@ where
     ret
 }
 
+pub struct ReplaceIterator<'input, 'replacement, RULE>
+where
+    RULE: Tokenizer,
+{
+    ctx: Context<'input>,
+    last_state: Chars<'input>,
+    rule: Rule<RULE>,
+    replacement: &'replacement str,
+    output: String,
+}
+
+struct Replacement<'input, 'buffer> {
+    slice: &'input str,
+    parent: &'buffer mut str,
+}
+
+impl<'inputstr, 'repl, RULE> ReplaceIterator<'inputstr, 'repl, RULE>
+where
+    RULE: Tokenizer,
+{
+    fn new(str: &'inputstr str, repl: &'repl str, rule: Rule<RULE>) -> Self {
+        let ctx = Context::new(str);
+        let last_state = ctx.snapshot();
+        Self {
+            ctx,
+            last_state,
+            rule,
+            replacement: repl,
+            output: String::with_capacity(str.len()),
+        }
+    }
+
+    fn output(self) -> String {
+        self.output
+    }
+}
+
+impl<'inputstr, 'repl, RULE> Iterator for ReplaceIterator<'inputstr, 'repl, RULE>
+where
+    RULE: Tokenizer,
+{
+    type Item = ();
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let finder = seq!(
+            zero_or_more(and!(ANY, not(self.rule.clone()))),
+            peek(self.rule.clone())
+        );
+
+        if !finder.check(&mut self.ctx) {
+            self.output.push_str(self.last_state.as_str());
+            return None;
+        }
+
+        let slice =
+            get_slice_between_slices(self.last_state.as_str(), self.ctx.snapshot().as_str())
+                .expect("It will be so strange to crash here");
+        self.output += slice;
+        self.output += self.replacement;
+        self.rule.check(&mut self.ctx);
+        self.last_state = self.ctx.snapshot();
+        Some(())
+    }
+}
+
+fn replace_iterator<'input, 'repl, RULE>(
+    string: &'input str,
+    repl: &'repl str,
+    rule: Rule<RULE>,
+) -> ReplaceIterator<'input, 'repl, RULE>
+where
+    RULE: Tokenizer,
+{
+    ReplaceIterator::new(string, repl, rule)
+}
+
 trait StrSliceExt<'string_lifetime> {
-    fn find_iterator<RULE: Tokenizer>(self, rule: RULE) -> FindIterator<'string_lifetime, RULE>;
-    fn replace<RULE: Tokenizer>(self, rule: RULE, repl: &str) -> String;
+    fn find_iterator<RULE: Tokenizer>(
+        self,
+        rule: Rule<RULE>,
+    ) -> FindIterator<'string_lifetime, RULE>;
+    fn replace<RULE: Tokenizer>(self, rule: Rule<RULE>, repl: &str) -> String;
 }
 
 impl<'a> StrSliceExt<'a> for &'a str {
-    fn find_iterator<RULE: Tokenizer>(self, rule: RULE) -> FindIterator<'a, RULE> {
+    fn find_iterator<RULE: Tokenizer>(self, rule: Rule<RULE>) -> FindIterator<'a, RULE> {
         find_iterator(self, rule)
     }
 
-    fn replace<RULE: Tokenizer>(self, rule: RULE, repl: &str) -> String {
+    fn replace<RULE: Tokenizer>(self, rule: Rule<RULE>, repl: &str) -> String {
         replace(self, rule, repl)
+    }
+}
+
+impl<T, U> Add<Rule<U>> for Rule<T>
+where
+    T: Tokenizer,
+    U: Tokenizer,
+{
+    type Output = Rule<SeqRule<T, U>>;
+
+    fn add(self, rhs: Rule<U>) -> Self::Output {
+        Rule(SeqRule(self.0, rhs.0))
+    }
+}
+
+impl<T> Not for Rule<T>
+where
+    T: Tokenizer,
+{
+    type Output = Rule<NotRule<T>>;
+    fn not(self) -> Self::Output {
+        Rule(NotRule(self.0))
+    }
+}
+
+impl<T, U> Mul<U> for Rule<T>
+where
+    T: Tokenizer,
+    U: RangeBounds<usize> + Clone,
+{
+    type Output = Rule<RepeatRule<T, U>>;
+    fn mul(self, rhs: U) -> Self::Output {
+        repeat(self, rhs)
     }
 }
 
@@ -663,9 +819,9 @@ mod tests {
     #[test]
     fn test_seq() {
         let mut con = Context::new("Osama");
-        assert!(!seq!(exact("O"), exact("k")).check(&mut con));
-        assert!(seq!(exact("O"), exact("s")).check(&mut con));
-        let x = seq!(exact("a"), END);
+        assert!(!(exact("O") + exact("k")).check(&mut con));
+        assert!((exact("O") + exact("s")).check(&mut con));
+        let x = exact("a") + END;
         x.check(&mut con);
     }
 
@@ -673,14 +829,7 @@ mod tests {
     fn test_check() {
         assert!(check(
             "Osama",
-            seq!(
-                exact("O"),
-                exact("s"),
-                exact("a"),
-                exact("m"),
-                exact("a"),
-                END
-            )
+            exact("O") + exact("s") + exact("a") + exact("m") + exact("a") + END
         ));
     }
 
@@ -691,6 +840,7 @@ mod tests {
 
     #[test]
     fn test_in_range() {
+        let k = exact("Osama") * (0..5);
         assert!(check("O", ALPHABET));
         assert!(!check("1", ALPHABET));
         assert!(!check("O", DIGIT));
@@ -763,6 +913,17 @@ mod tests {
         let mut ctx = Context::new("....ABC");
 
         assert!(seq!(until(exact("ABC")), exact("ABC")).check(&mut ctx));
-        println!("{}", ctx.state.as_str())
+    }
+
+    #[test]
+    fn test_replace_iter() {
+        let mut it = replace_iterator(
+            "xxxxxOsamaOsamaxxDogxxxCatxxCatxx",
+            "AAA",
+            or!(exact("Osama"), exact("Cat")),
+        );
+
+        it.next();
+        assert_eq!(it.output, "xxxxxOsamaOsamaxxDogxxxCatxxCatxx".to_owned());
     }
 }
