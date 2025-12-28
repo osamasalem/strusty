@@ -660,82 +660,6 @@ where
     ret
 }
 
-pub struct ReplaceIterator<'input, 'replacement, RULE>
-where
-    RULE: Tokenizer,
-{
-    ctx: Context<'input>,
-    last_state: Chars<'input>,
-    rule: Rule<RULE>,
-    replacement: &'replacement str,
-    output: String,
-}
-
-struct Replacement<'input, 'buffer> {
-    slice: &'input str,
-    parent: &'buffer mut str,
-}
-
-impl<'inputstr, 'repl, RULE> ReplaceIterator<'inputstr, 'repl, RULE>
-where
-    RULE: Tokenizer,
-{
-    fn new(str: &'inputstr str, repl: &'repl str, rule: Rule<RULE>) -> Self {
-        let ctx = Context::new(str);
-        let last_state = ctx.snapshot();
-        Self {
-            ctx,
-            last_state,
-            rule,
-            replacement: repl,
-            output: String::with_capacity(str.len()),
-        }
-    }
-
-    fn output(self) -> String {
-        self.output
-    }
-}
-
-impl<'inputstr, 'repl, RULE> Iterator for ReplaceIterator<'inputstr, 'repl, RULE>
-where
-    RULE: Tokenizer,
-{
-    type Item = ();
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let finder = seq!(
-            zero_or_more(and!(ANY, not(self.rule.clone()))),
-            peek(self.rule.clone())
-        );
-
-        if !finder.check(&mut self.ctx) {
-            self.output.push_str(self.last_state.as_str());
-            return None;
-        }
-
-        let slice =
-            get_slice_between_slices(self.last_state.as_str(), self.ctx.snapshot().as_str())
-                .expect("It will be so strange to crash here");
-        self.output += slice;
-        self.output += self.replacement;
-        self.rule.check(&mut self.ctx);
-        self.last_state = self.ctx.snapshot();
-        Some(())
-    }
-}
-
-fn replace_iterator<'input, 'repl, RULE>(
-    string: &'input str,
-    repl: &'repl str,
-    rule: Rule<RULE>,
-) -> ReplaceIterator<'input, 'repl, RULE>
-where
-    RULE: Tokenizer,
-{
-    ReplaceIterator::new(string, repl, rule)
-}
-
 trait StrSliceExt<'string_lifetime> {
     fn find_iterator<RULE: Tokenizer>(
         self,
@@ -913,17 +837,5 @@ mod tests {
         let mut ctx = Context::new("....ABC");
 
         assert!(seq!(until(exact("ABC")), exact("ABC")).check(&mut ctx));
-    }
-
-    #[test]
-    fn test_replace_iter() {
-        let mut it = replace_iterator(
-            "xxxxxOsamaOsamaxxDogxxxCatxxCatxx",
-            "AAA",
-            or!(exact("Osama"), exact("Cat")),
-        );
-
-        it.next();
-        assert_eq!(it.output, "xxxxxOsamaOsamaxxDogxxxCatxxCatxx".to_owned());
     }
 }
