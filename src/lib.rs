@@ -3,16 +3,21 @@
 #![allow(dead_code)]
 #![warn(clippy::all)]
 
+/// A parser combinator library for string parsing in Rust.
+/// This library provides a set of combinators to build parsers for strings.
+/// It uses a context-based approach with backtracking.
 use std::{
     cmp::Ordering,
     collections::HashMap,
     ops::{Add, Bound, Mul, Not, Range, RangeBounds, RangeFrom},
-    slice,
+    ptr, slice,
     str::{self, Chars},
 };
 
 const NO_NAME_KEY: &str = "<NO-NAME>";
 
+/// Macro to create a sequence of rules.
+/// Takes multiple rules and combines them into a single sequence rule.
 macro_rules! seq {
     ($e:expr) => {
       $e
@@ -22,6 +27,8 @@ macro_rules! seq {
     }
 }
 
+/// Macro to create an AND rule.
+/// Takes multiple rules and combines them with AND logic.
 macro_rules! and {
     ($e:expr) => {
         $e
@@ -32,6 +39,8 @@ macro_rules! and {
     }
 }
 
+/// Macro to create an OR rule.
+/// Takes multiple rules and combines them with OR logic.
 macro_rules! or {
     ($e:expr) => {
         $e
@@ -42,13 +51,17 @@ macro_rules! or {
 }
 
 #[derive(Copy, Clone)]
+/// A rule that wraps a tokenizer.
+/// Provides methods to combine rules and perform parsing operations.
 struct Rule<T: Tokenizer>(T);
 
 impl<T: Tokenizer> Rule<T> {
+    /// Checks if the rule matches the current context.
     fn check(&self, ctx: &mut Context) -> bool {
         self.0.check(ctx)
     }
 
+    /// Finds the next match of the rule in the context.
     fn find<'callerscope>(&self, ctx: &mut Context<'callerscope>) -> Option<&'callerscope str> {
         let init = ctx.snapshot();
         if until(self.clone()).check(ctx) {
@@ -62,6 +75,7 @@ impl<T: Tokenizer> Rule<T> {
         None
     }
 
+    /// Combines this rule with another in sequence.
     fn then<RULE>(self, other: Rule<RULE>) -> Rule<SeqRule<T, RULE>>
     where
         RULE: Tokenizer,
@@ -69,14 +83,17 @@ impl<T: Tokenizer> Rule<T> {
         seq!(self, other)
     }
 
+    /// Makes this rule optional (0 or 1 occurrence).
     fn maybe(self) -> Rule<RepeatRule<T, Range<usize>>> {
         optional(self)
     }
 
+    /// Negates this rule.
     fn not(self) -> Rule<NotRule<T>> {
         not(self)
     }
 
+    /// Combines this rule with another using OR logic.
     fn or<RULE>(self, other: Rule<RULE>) -> Rule<OrRule<T, RULE>>
     where
         RULE: Tokenizer,
@@ -125,16 +142,23 @@ fn compare_snapshot<'callerscope>(
 }
 
 pub struct Context<'source> {
+    source: &'source str,
     state: Chars<'source>,
     matches: HashMap<&'static str, Vec<String>>,
 }
 
 impl<'inputstring> Context<'inputstring> {
+    /// Creates a new parsing context from the input string.
     pub fn new(text: &'inputstring str) -> Self {
         Self {
+            source: text,
             state: text.chars(),
             matches: HashMap::default(),
         }
+    }
+
+    fn bot(&self) -> bool {
+        ptr::eq(self.source.as_ptr(), self.state.as_str().as_ptr())
     }
 
     fn next(&mut self) -> Option<char> {
@@ -160,7 +184,8 @@ impl<'inputstring> Context<'inputstring> {
         self.matches.entry(key).or_default().push(string);
     }
 
-    fn get_named(&self, key: &str) -> Option<&[String]> {
+    /// Retrieves captured matches by key.
+    pub fn get_named(&self, key: &str) -> Option<&[String]> {
         self.matches.get(key).map(Vec::as_slice)
     }
 }
@@ -169,10 +194,12 @@ pub trait Tokenizer: Clone
 where
     Self: Sized,
 {
+    /// Checks if this tokenizer matches the current context.
     fn check(&self, ctx: &mut Context) -> bool;
 }
 
 #[derive(Copy, Clone)]
+/// A rule that matches any single character.
 pub struct AnyRule;
 
 impl Tokenizer for AnyRule {
@@ -181,10 +208,11 @@ impl Tokenizer for AnyRule {
     }
 }
 
+/// A rule that matches any single character.
 pub const ANY: Rule<AnyRule> = Rule(AnyRule);
 
 #[derive(Clone)]
-
+/// A rule that matches an exact string.
 pub struct IsRule<'pattern>(&'pattern str);
 
 impl Tokenizer for IsRule<'_> {
@@ -204,11 +232,13 @@ impl Tokenizer for IsRule<'_> {
     }
 }
 
+/// Creates a rule that matches an exact string.
 pub const fn exact(chr: &str) -> Rule<IsRule<'_>> {
     Rule(IsRule(chr))
 }
 
 #[derive(Clone)]
+/// A rule that matches any character within a given set.
 pub struct InRule<'pattern>(&'pattern str);
 
 impl Tokenizer for InRule<'_> {
@@ -224,6 +254,7 @@ impl Tokenizer for InRule<'_> {
     }
 }
 
+/// Creates a rule that matches any character within the given set.
 const fn within(set: &str) -> Rule<InRule<'_>> {
     Rule(InRule(set))
 }
@@ -233,6 +264,7 @@ fn without(set: &str) -> Rule<RepeatRule<AndRule<AnyRule, NotRule<InRule<'_>>>, 
 }
 
 #[derive(Clone)]
+/// A rule that matches a sequence of two rules.
 pub struct SeqRule<LEFT, RIGHT>(LEFT, RIGHT);
 
 impl<LEFT, RIGHT> Tokenizer for SeqRule<LEFT, RIGHT>
@@ -252,6 +284,7 @@ where
 }
 
 #[derive(Clone)]
+/// A rule that matches the end of the input.
 pub struct EndRule;
 
 impl Tokenizer for EndRule {
@@ -265,25 +298,24 @@ impl Tokenizer for EndRule {
     }
 }
 
+/// A rule that matches the end of the input.
 const END: Rule<EndRule> = Rule(EndRule);
 
 #[derive(Clone)]
+/// A rule that matches the beginning of the input.
 pub struct BeginRule;
 
 impl Tokenizer for BeginRule {
     fn check(&self, ctx: &mut Context) -> bool {
-        let start = ctx.snapshot();
-        if ctx.previous().is_some() {
-            ctx.restore(start);
-            return false;
-        }
-        true
+        ctx.bot()
     }
 }
 
+/// A rule that matches the beginning of the input.
 const BEGIN: Rule<BeginRule> = Rule(BeginRule);
 
 #[derive(Clone)]
+/// A rule that matches any character within a given range.
 pub struct InRangeRule<CHARRANGE>(CHARRANGE);
 
 impl<CHARRANGE> Tokenizer for InRangeRule<CHARRANGE>
@@ -301,6 +333,7 @@ where
     }
 }
 
+/// Creates a rule that matches any character within the given range.
 const fn in_range<RANGE>(range: RANGE) -> Rule<InRangeRule<RANGE>>
 where
     RANGE: RangeBounds<char> + Clone,
@@ -309,6 +342,7 @@ where
 }
 
 #[derive(Clone)]
+/// A rule that matches either of two rules.
 pub struct OrRule<LEFT, RIGHT>(LEFT, RIGHT);
 
 impl<LEFT, RIGHT> Tokenizer for OrRule<LEFT, RIGHT>
@@ -326,6 +360,7 @@ where
     }
 }
 
+/// Creates an OR rule from two rules.
 fn or<LEFT, RIGHT>(
     Rule { 0: left }: Rule<LEFT>,
     Rule { 0: right }: Rule<RIGHT>,
@@ -338,6 +373,7 @@ where
 }
 
 #[derive(Clone)]
+/// A rule that matches both rules in sequence, with backtracking.
 pub struct AndRule<LEFT, RIGHT>(LEFT, RIGHT);
 
 impl<LEFT, RIGHT> Tokenizer for AndRule<LEFT, RIGHT>
@@ -363,6 +399,7 @@ where
     }
 }
 
+/// Creates an AND rule from two rules.
 fn and<LEFT, RIGHT>(
     Rule { 0: left }: Rule<LEFT>,
     Rule { 0: right }: Rule<RIGHT>,
@@ -375,6 +412,7 @@ where
 }
 
 #[derive(Clone)]
+/// A rule that negates another rule.
 pub struct NotRule<RULE>(RULE);
 
 impl<RULE> Tokenizer for NotRule<RULE>
@@ -392,6 +430,7 @@ where
     }
 }
 
+/// Creates a NOT rule from a rule.
 fn not<RULE>(Rule { 0: rule }: Rule<RULE>) -> Rule<NotRule<RULE>>
 where
     RULE: Tokenizer,
@@ -408,6 +447,7 @@ const fn translate_bound(bounds: Bound<&usize>) -> usize {
     }
 }
 #[derive(Clone)]
+/// A rule that repeats another rule a specified number of times.
 pub struct RepeatRule<RULE, RANGE>(RULE, RANGE)
 where
     RANGE: RangeBounds<usize> + Clone;
@@ -427,6 +467,7 @@ where
     }
 }
 
+/// Creates a repeat rule from a rule and a range.
 fn repeat<RULE, RANGE>(Rule { 0: rule }: Rule<RULE>, rng: RANGE) -> Rule<RepeatRule<RULE, RANGE>>
 where
     RULE: Tokenizer,
@@ -446,7 +487,7 @@ fn optional<RULE>(rule: Rule<RULE>) -> Rule<RepeatRule<RULE, Range<usize>>>
 where
     RULE: Tokenizer,
 {
-    repeat(rule, 0..1)
+    repeat(rule, 0..2)
 }
 
 fn one_or_more<RULE>(rule: Rule<RULE>) -> Rule<RepeatRule<RULE, RangeFrom<usize>>>
@@ -473,7 +514,7 @@ where
 }
 
 #[derive(Copy, Clone)]
-
+/// A rule that checks a character using a validator function.
 pub struct CheckCharRule<VALIDATOR>(VALIDATOR);
 
 impl<VALIDATOR> Tokenizer for CheckCharRule<VALIDATOR>
@@ -482,10 +523,10 @@ where
 {
     fn check(&self, ctx: &mut Context) -> bool {
         let start = ctx.snapshot();
-        if let Some(ch) = ctx.next() {
-            if self.0(ch) {
-                return true;
-            }
+        if let Some(ch) = ctx.next()
+            && self.0(ch)
+        {
+            return true;
         }
         ctx.restore(start);
         false
@@ -494,6 +535,7 @@ where
 
 type CharFunction = fn(char) -> bool;
 
+/// Creates a rule that checks characters using a validator function.
 fn check_char<VALIDATOR>(function: VALIDATOR) -> Rule<CheckCharRule<VALIDATOR>>
 where
     VALIDATOR: Fn(char) -> bool + Clone + Copy,
@@ -502,7 +544,7 @@ where
 }
 
 #[derive(Copy, Clone)]
-
+/// A rule that captures matched text under a named key.
 pub struct CaptureRule<RULE>(&'static str, RULE);
 
 impl<RULE> Tokenizer for CaptureRule<RULE>
@@ -520,6 +562,7 @@ where
     }
 }
 
+/// Creates a named capture rule.
 fn named_capture<RULE>(str: &'static str, Rule { 0: rule }: Rule<RULE>) -> Rule<CaptureRule<RULE>>
 where
     RULE: Tokenizer,
@@ -527,6 +570,7 @@ where
     Rule(CaptureRule(str, rule))
 }
 
+/// Creates an unnamed capture rule.
 fn capture<RULE>(rule: Rule<RULE>) -> Rule<CaptureRule<RULE>>
 where
     RULE: Tokenizer,
@@ -581,24 +625,34 @@ type Alphanumeric = Rule<
     >,
 >;
 
+/// A rule that matches any lowercase letter.
 const SMALL_ALPHABET: Rule<CheckCharRule<CharFunction>> = Rule(CheckCharRule(char::is_lowercase));
+/// A rule that matches any uppercase letter.
 const CAPITAL_ALPHABET: Rule<CheckCharRule<CharFunction>> = Rule(CheckCharRule(char::is_uppercase));
+/// A rule that matches any digit.
 const DIGIT: Rule<CheckCharRule<CharFunction>> = Rule(CheckCharRule(|c| char::is_digit(c, 10)));
+/// A rule that matches any letter (upper or lower case).
 const ALPHABET: Rule<OrRule<CheckCharRule<CharFunction>, CheckCharRule<CharFunction>>> =
     Rule(OrRule(SMALL_ALPHABET.0, CAPITAL_ALPHABET.0));
+/// A rule that matches any alphanumeric character.
 const ALPHANUMERIC: Alphanumeric = Rule(OrRule(ALPHABET.0, DIGIT.0));
+/// A rule that matches any symbol (non-alphanumeric).
 const SYMBOL: Symbol = Rule(NotRule(ALPHANUMERIC.0));
+/// A rule that matches any whitespace character.
 const WHITESPACE: Rule<CheckCharRule<CharFunction>> = Rule(CheckCharRule(char::is_whitespace));
+/// A rule that matches a word (one or more letters).
 const WORD: Word = Rule(RepeatRule(ALPHABET.0, 1..));
 
-fn check<RULE>(str: &str, rule: Rule<RULE>) -> bool
+/// Checks if the entire string matches the given rule.
+fn check<RULE>(slice: &str, rule: Rule<RULE>) -> bool
 where
     RULE: Tokenizer,
 {
-    let mut ctx = Context::new(str);
+    let mut ctx = Context::new(slice);
     rule.check(&mut ctx)
 }
 
+/// An iterator that finds all matches of a rule in a string.
 pub struct FindIterator<'input, RULE>
 where
     RULE: Tokenizer,
@@ -630,6 +684,7 @@ where
     }
 }
 
+/// Creates an iterator that finds all matches of a rule in a string.
 fn find_iterator<RULE>(str: &str, rule: Rule<RULE>) -> FindIterator<'_, RULE>
 where
     RULE: Tokenizer,
@@ -637,6 +692,7 @@ where
     FindIterator::new(str, rule)
 }
 
+/// Replaces all matches of a rule in a string with a replacement string.
 fn replace<RULE>(str: &str, rule: Rule<RULE>, repl: &str) -> String
 where
     RULE: Tokenizer,
@@ -660,11 +716,14 @@ where
     ret
 }
 
+/// Extension trait for &str to provide parsing methods.
 trait StrSliceExt<'string_lifetime> {
+    /// Creates an iterator that finds all matches of a rule.
     fn find_iterator<RULE: Tokenizer>(
         self,
         rule: Rule<RULE>,
     ) -> FindIterator<'string_lifetime, RULE>;
+    /// Replaces all matches of a rule with a replacement string.
     fn replace<RULE: Tokenizer>(self, rule: Rule<RULE>, repl: &str) -> String;
 }
 
@@ -685,6 +744,7 @@ where
 {
     type Output = Rule<SeqRule<T, U>>;
 
+    /// Combines two rules in sequence using the + operator.
     fn add(self, rhs: Rule<U>) -> Self::Output {
         Rule(SeqRule(self.0, rhs.0))
     }
@@ -695,6 +755,7 @@ where
     T: Tokenizer,
 {
     type Output = Rule<NotRule<T>>;
+    /// Negates a rule using the ! operator.
     fn not(self) -> Self::Output {
         Rule(NotRule(self.0))
     }
@@ -706,6 +767,7 @@ where
     U: RangeBounds<usize> + Clone,
 {
     type Output = Rule<RepeatRule<T, U>>;
+    /// Repeats a rule using the * operator with a range.
     fn mul(self, rhs: U) -> Self::Output {
         repeat(self, rhs)
     }
@@ -835,7 +897,114 @@ mod tests {
     #[test]
     fn test_until() {
         let mut ctx = Context::new("....ABC");
-
         assert!(seq!(until(exact("ABC")), exact("ABC")).check(&mut ctx));
+    }
+
+    #[test]
+    fn test_alphabet_rules() {
+        assert!(check("a", SMALL_ALPHABET));
+        assert!(check("A", CAPITAL_ALPHABET));
+        assert!(check("1", DIGIT));
+        assert!(check("a", ALPHABET));
+        assert!(check("A", ALPHABET));
+        assert!(check("1", ALPHANUMERIC));
+        assert!(check("a", ALPHANUMERIC));
+        assert!(!check("!", ALPHANUMERIC));
+        assert!(check("!", SYMBOL));
+        assert!(check(" ", WHITESPACE));
+        assert!(check("hello", WORD));
+        assert!(!check("123", WORD));
+    }
+
+    #[test]
+    fn test_or_rule() {
+        let rule = or!(exact("cat"), exact("dog"));
+        assert!(check("cat", rule.clone()));
+        assert!(check("dog", rule));
+        assert!(!check("bird", or!(exact("cat"), exact("dog"))));
+    }
+
+    #[test]
+    fn test_not_rule() {
+        let rule = !exact("cat");
+        assert!(check("dog", rule));
+        assert!(!check("cat", !exact("cat")));
+    }
+
+    #[test]
+    fn test_repeat_rule() {
+        let rule = exact("a") * (2..4);
+        assert!(check("aa", rule.clone()));
+        assert!(check("aaa", rule.clone()));
+        assert!(!check("a", rule.clone()));
+        assert!(!check("aaaaa", rule + END));
+    }
+
+    #[test]
+    fn test_optional_rule() {
+        let rule = exact("a").maybe() + exact("b");
+        assert!(check("ab", rule.clone()));
+        assert!(check("b", rule));
+    }
+
+    #[test]
+    fn test_peek() {
+        let rule = peek(exact("hello")) + exact("hello");
+        assert!(check("hello", rule));
+        assert!(!check("world", peek(exact("hello")) + exact("world")));
+    }
+
+    #[test]
+    fn test_in_range_function() {
+        let rule = in_range('a'..='z');
+        assert!(check("a", rule.clone()));
+        assert!(check("m", rule.clone()));
+        assert!(!check("A", rule));
+    }
+
+    #[test]
+    fn test_named_capture() {
+        let mut ctx = Context::new("hello world");
+        let rule = named_capture("word", WORD);
+        assert!(rule.check(&mut ctx));
+        assert_eq!(ctx.get_named("word").unwrap()[0], "hello");
+    }
+
+    #[test]
+    fn test_find_iterator_edge_cases() {
+        let vec: Vec<_> = "aaa".find_iterator(exact("a")).collect();
+        assert_eq!(vec, vec!["a", "a", "a"]);
+
+        let vec: Vec<_> = "abc".find_iterator(exact("d")).collect();
+        assert_eq!(vec, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn test_replace_edge_cases() {
+        let result = replace("", exact("a"), "b");
+        assert_eq!(result, "");
+
+        let result = replace("aaa", exact("a"), "b");
+        assert_eq!(result, "bbb");
+
+        let result = replace("abc", exact("d"), "e");
+        assert_eq!(result, "abc");
+    }
+
+    #[test]
+    fn test_context_snapshot_restore() {
+        let mut ctx = Context::new("test");
+        let snap = ctx.snapshot();
+        ctx.next();
+        ctx.restore(snap);
+        assert_eq!(ctx.next(), Some('t'));
+    }
+
+    #[test]
+    fn test_end_and_begin() {
+        assert!(check("", END));
+        assert!(!check("a", END));
+        assert!(check("", BEGIN));
+        assert!(check("ab", BEGIN + exact("ab") + END));
     }
 }
